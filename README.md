@@ -1,6 +1,6 @@
 # Webhook Platform
 
-A multi-tenant webhook API foundation. Phase 1 provides health checks and worker infrastructure, Phase 2 adds authentication and tenant-scoped API keys, and Phase 3 adds endpoint management and event ingestion with pending delivery fan-out.
+A multi-tenant webhook API. Phases 1-3 provide the foundation, authentication, endpoint management, and event ingestion; Phase 4 sends signed HTTP deliveries through Celery and records each delivery attempt.
 
 ## Stack and run
 
@@ -77,3 +77,13 @@ Passwords, JWTs, raw API keys, and signing secrets are never written to applicat
 - Endpoint subscriptions are `event_types`; `null` means subscribe to all event types. Event payloads are limited by `EVENT_PAYLOAD_MAX_BYTES` (default 262144, maximum 1048576).
 
 Endpoint URL checks require HTTP or HTTPS and reject credentials, fragments, local hostnames, and non-public literal IP addresses. DNS resolution/rebinding and other advanced SSRF defenses are deferred to Phase 7; only register trusted destination URLs.
+
+## Delivery engine
+
+Newly committed deliveries are queued to Celery's `webhooks` queue. The worker sends the event JSON and signs those exact bytes with `X-Webhook-Signature: t=<unix>,v1=<hmac_sha256(secret, "<t>.<raw_body>")>`. Each outgoing attempt is stored in `delivery_attempts` with its number, start/completion timestamps, response code or safe error category, duration, and outcome. The worker skips rows that are not `pending`, preventing duplicate task messages from repeating an active or successful POST. Failed attempts remain `retrying`; scheduled retries, attempt limits, and dead-letter transitions are Phase 5 work.
+
+## Local mock webhook receiver
+
+For development, start the isolated Compose receiver with `docker compose --profile dev up -d mock-receiver`. It binds the host port on loopback only. Configure a test endpoint in the API to POST to `http://mock-receiver:9000/webhook`; inspect captured method, headers, and JSON at `http://127.0.0.1:9000/requests`. Set `MOCK_RECEIVER_STATUS_CODE` to simulate responses such as 200 or 503, and `MOCK_RECEIVER_DELAY_SECONDS` to simulate a slow receiver. The profile is opt-in and is not started by the production Compose command.
+
+Alternatively, run `python tools/mock_receiver.py --port 9001 --status-code 200` directly on the host; this standalone mode defaults to binding `127.0.0.1`.

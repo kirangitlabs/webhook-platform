@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import logging
 from dataclasses import dataclass
 from uuid import UUID, uuid4
 
@@ -12,7 +13,10 @@ from sqlalchemy.orm import Session
 from app.models.delivery import Delivery
 from app.models.endpoint import Endpoint
 from app.models.event import Event
+from app.services.dispatch import enqueue_delivery
 from app.services.ownership import user_owned
+
+logger = logging.getLogger(__name__)
 
 
 class IdempotencyPayloadMismatch(Exception):
@@ -91,14 +95,11 @@ def ingest_event(
     db.add(event)
     try:
         db.flush()
-        db.add_all(
-            [
-                Delivery(
-                    event_id=event.id, endpoint_id=endpoint.id, user_id=user_id, status="pending"
-                )
-                for endpoint in matching
-            ]
-        )
+        deliveries = [
+            Delivery(event_id=event.id, endpoint_id=endpoint.id, user_id=user_id, status="pending")
+            for endpoint in matching
+        ]
+        db.add_all(deliveries)
         db.commit()
     except IntegrityError:
         db.rollback()
@@ -114,4 +115,14 @@ def ingest_event(
         db.rollback()
         raise
     db.refresh(event)
+    for delivery in deliveries:
+        try:
+            enqueue_delivery(delivery.id)
+        except Exception as exc:
+            # The committed row remains pending for later database recovery.
+            logger.warning(
+                "delivery_enqueue_failed delivery_id=%s error_type=%s",
+                delivery.id,
+                type(exc).__name__,
+            )
     return EventIngestionResult(event=event, pending_deliveries=len(matching), created=True)

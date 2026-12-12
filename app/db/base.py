@@ -21,6 +21,7 @@ class Base(DeclarativeBase):
 # Ensure Alembic sees every mapped table when it imports Base.metadata.
 from app.models import api_key as _api_key  # noqa: E402,F401
 from app.models import delivery as _delivery  # noqa: E402,F401
+from app.models import delivery_attempt as _delivery_attempt  # noqa: E402,F401
 from app.models import endpoint as _endpoint  # noqa: E402,F401
 from app.models import event as _event  # noqa: E402,F401
 from app.models import user as _user  # noqa: E402,F401

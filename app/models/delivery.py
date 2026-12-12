@@ -1,13 +1,19 @@
-"""Pending delivery fan-out records; processing belongs to Phase 4."""
+"""Persisted delivery work items and their attempt relationship."""
+
+from __future__ import annotations
 
 import uuid
 from datetime import datetime
+from typing import TYPE_CHECKING
 
 from sqlalchemy import DateTime, ForeignKey, Index, String, UniqueConstraint, Uuid
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.time import utc_now
 from app.db.base import Base
+
+if TYPE_CHECKING:
+    from app.models.delivery_attempt import DeliveryAttempt
 
 
 class Delivery(Base):
@@ -47,4 +53,9 @@ class Delivery(Base):
         default=utc_now,
         onupdate=utc_now,
         server_default="now()",
+    )
+    attempts: Mapped[list[DeliveryAttempt]] = relationship(
+        back_populates="delivery",
+        cascade="all, delete-orphan",
+        order_by="DeliveryAttempt.attempt_number",
     )

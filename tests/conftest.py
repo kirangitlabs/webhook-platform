@@ -84,8 +84,12 @@ def db_session(db_connection) -> Generator[Session, None, None]:
 
 
 @pytest.fixture
-def db_client(db_connection) -> Generator[TestClient, None, None]:
+def db_client(db_connection, monkeypatch: pytest.MonkeyPatch) -> Generator[TestClient, None, None]:
     """Override request sessions to use the isolated integration transaction."""
+    monkeypatch.setattr(
+        "app.services.events.enqueue_delivery",
+        lambda *args, **kwargs: None,
+    )
 
     def override_get_db() -> Generator[Session, None, None]:
         db = Session(

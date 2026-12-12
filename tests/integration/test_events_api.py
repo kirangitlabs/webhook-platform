@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
+from unittest.mock import Mock
 from uuid import UUID
 
 import pytest
@@ -70,6 +71,23 @@ def test_event_ingestion_fans_out_to_matching_active_endpoints(db_client, db_ses
         endpoint.event_types is None or "invoice.created" in endpoint.event_types
         for endpoint in endpoints
     )
+
+
+def test_new_event_dispatches_each_delivery_to_webhooks_queue(db_client, monkeypatch) -> None:
+    enqueue = Mock()
+    monkeypatch.setattr("app.services.events.enqueue_delivery", enqueue)
+    _user_id, token = create_authenticated_user(db_client, "dispatch@example.com")
+    _create_endpoint(db_client, token)
+
+    response = _ingest(
+        db_client,
+        token,
+        {"event_type": "order.created", "payload": {"order_id": "ord_456"}},
+    )
+
+    assert response.status_code == 202
+    assert enqueue.call_count == 1
+    assert enqueue.call_args.args[0]
 
 
 def test_event_idempotency_same_payload_mismatch_and_tenant_scope(db_client, db_session) -> None:

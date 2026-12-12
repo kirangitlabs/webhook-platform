@@ -14,7 +14,7 @@
 | P1 | Foundation | [x] done |
 | P2 | Auth and tenancy | [x] done |
 | P3 | Endpoints and events | [x] done |
-| P4 | Delivery engine | [ ] pending |
+| P4 | Delivery engine | [x] done |
 | P5 | Reliability | [ ] pending |
 | P6 | Logs and replay | [ ] pending |
 | P7 | Hardening | [ ] pending |
@@ -53,12 +53,12 @@
 
 ### P4 Delivery engine
 
-- [ ] Celery deliver task
-- [ ] HMAC signing
-- [ ] httpx POST with timeout
-- [ ] Attempt logging
-- [ ] Mock receiver tool
-- [ ] Tests
+- [x] Celery `deliveries.deliver` task registered and routed to `webhooks`
+- [x] HMAC signing
+- [x] httpx POST with a 10-second timeout
+- [x] Attempt logging (one database row per attempt)
+- [x] Mock receiver tool
+- [x] Tests for task registration, queue routing, signed POST, and event dispatch
 
 ### P5 Reliability
 
@@ -102,7 +102,9 @@ Phase 1 verified commit: `66438795a02ab21af2806b502ae83d95d863f8e8`.
 
 Phase 2 is complete. Users register and authenticate with Argon2 passwords and HS256 JWTs. API keys are tenant-scoped, SHA-256 hashed, returned only at creation, and revocable. The user and API-key schema is managed by Alembic. Password/JWT/API-key protections, tenant isolation, migrations, and Docker smoke requests were verified.
 
-Phase 3 is complete. Tenant-scoped endpoints support CRUD, event subscriptions, deactivation, and one-time signing-secret disclosure. Endpoint secrets are encrypted at rest with AES-256-GCM under the dedicated `ENDPOINT_ENCRYPTION_KEY`; event ingestion validates bounded JSON payloads, persists idempotency fingerprints, and transactionally fans out pending delivery rows. The secret encryption key must be backed up: losing it makes existing endpoint secrets unrecoverable. Outgoing delivery processing and Celery enqueueing remain Phase 4 work. URL checks reject local hostnames and non-public literal IPs, but DNS rebinding and advanced SSRF defenses remain Phase 7 work.
+Phase 3 is complete. Tenant-scoped endpoints support CRUD, event subscriptions, deactivation, and one-time signing-secret disclosure. Endpoint secrets are encrypted at rest with AES-256-GCM under the dedicated `ENDPOINT_ENCRYPTION_KEY`; event ingestion validates bounded JSON payloads, persists idempotency fingerprints, and transactionally fans out pending delivery rows. The secret encryption key must be backed up: losing it makes existing endpoint secrets unrecoverable. URL checks reject local hostnames and non-public literal IPs, but DNS rebinding and advanced SSRF defenses remain Phase 7 work.
+
+Phase 4 is complete. Newly committed delivery rows are dispatched to `webhooks`. The registered Celery task locks and claims only pending rows, signs the raw JSON body with the endpoint secret, streams the HTTP response without storing its body, and updates delivery status. Each request records a numbered `DeliveryAttempt`, HTTP status or safe network error category, start/completion timestamps, duration, and outcome. Duplicate task messages skip rows already claimed or completed. The opt-in mock receiver captures synthetic requests and supports configurable status codes and delays; it binds to loopback on the host by default. A final live smoke event reached Webhook.site and returned HTTP 200, with a persisted successful attempt. Retry scheduling and dead-letter transitions remain Phase 5 work; full DNS rebinding protection remains Phase 7 work.
 
 ## Tests and validation log
 
@@ -149,9 +151,27 @@ Phase 3 is complete. Tenant-scoped endpoints support CRUD, event subscriptions, 
 - `py -3.14 -m ruff format --check .` — passed; all 67 files formatted — 2026-12-12.
 - `git diff --check` — passed; no whitespace errors — 2026-12-12.
 
+## Phase 4 delivery verification log
+
+- `docker compose up -d --build api worker` — passed; both images rebuilt and restarted — 2026-12-12.
+- `docker compose exec -T -e DATABASE_URL=postgresql+psycopg://webhook:webhook@postgres:5432/webhook_test api alembic upgrade head` — passed; applied additive `20261212_03_delivery_attempts` migration to the dedicated test database — 2026-12-12.
+- `docker compose exec -T -e DATABASE_URL=postgresql+psycopg://webhook:webhook@postgres:5432/webhook_test api alembic check` — passed; no schema drift — 2026-12-12.
+- `docker compose exec -T api alembic upgrade head` — passed; applied additive attempt table migration to the configured development database — 2026-12-12.
+- `docker compose ps` — passed; API, worker, PostgreSQL, and Redis healthy — 2026-12-12.
+- `docker compose exec -T worker celery -A app.worker.celery_app:celery_app inspect registered` — passed; `deliveries.deliver` and `system.ping` registered — 2026-12-12.
+- Worker startup logs — passed; worker subscribed to `webhooks` and reported ready — 2026-12-12.
+- Local API smoke flow — registration 201, login 200, endpoint creation 201, fresh event acceptance 202 with one pending delivery; credentials and signing secret were not printed — 2026-12-12.
+- Worker log — passed; POST to Webhook.site received HTTP 200 and task completed `succeeded` — 2026-12-12.
+- PostgreSQL status check — passed; smoke delivery row is `succeeded` — 2026-12-12.
+- Python 3.12.16 disposable container on Compose network: `pytest -p no:cacheprovider` — passed, 77 tests — 2026-12-12.
+- Python 3.12.16 disposable container: `ruff check .` — passed — 2026-12-12.
+- Python 3.12.16 disposable container: `ruff format --check .` — passed, 75 files formatted — 2026-12-12.
+- `docker compose --profile dev up -d mock-receiver` and POST/GET smoke from worker — passed; receiver returned HTTP 200 and exposed captured synthetic request details at `/requests`; host binding was `127.0.0.1` — 2026-12-12.
+- Final live API event — accepted with one pending delivery; worker POST to Webhook.site returned HTTP 200, delivery status `succeeded`, and database recorded attempt 1 with response status 200 and duration — 2026-12-12.
+
 ## Remaining tasks
 
-- Phase 4 is next: implement actual outgoing delivery, HMAC signing, attempt logs, and delivery tests.
+- Phase 5 is next: implement application-managed exponential backoff, attempt limits, dead status, and the database sweeper.
 
 ## Known issues
 

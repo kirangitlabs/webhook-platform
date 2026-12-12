@@ -1,1 +1,1 @@
-"""Developer tools."""
+"""Standalone development utilities."""
