@@ -1,1 +1,1 @@
-"""SQLAlchemy models (introduced in later phases)."""
+"""SQLAlchemy model modules."""

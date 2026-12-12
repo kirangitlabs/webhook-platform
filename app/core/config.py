@@ -2,7 +2,7 @@
 
 from functools import lru_cache
 
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -13,6 +13,8 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6379/0"
     secret_key: SecretStr = SecretStr("change-this-development-secret")
     env: str = "development"
+    access_token_expire_minutes: int = Field(default=30, ge=1)
+    test_database_url: str | None = None
     log_level: str = "INFO"
     api_host: str = "0.0.0.0"
     api_port: int = 8000

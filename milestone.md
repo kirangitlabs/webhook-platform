@@ -12,7 +12,7 @@
 | Phase | Name | Status |
 |---|---|---|
 | P1 | Foundation | [x] done |
-| P2 | Auth and tenancy | [ ] pending |
+| P2 | Auth and tenancy | [x] done |
 | P3 | Endpoints and events | [ ] pending |
 | P4 | Delivery engine | [ ] pending |
 | P5 | Reliability | [ ] pending |
@@ -37,11 +37,11 @@
 
 ### P2 Auth and tenancy
 
-- [ ] User model
-- [ ] Register/login with JWT
-- [ ] API keys (hashed, shown once)
-- [ ] Auth dependencies
-- [ ] Tests
+- [x] User model
+- [x] Register/login with JWT
+- [x] API keys (hashed, shown once)
+- [x] Auth dependencies
+- [x] Tests
 
 ### P3 Endpoints and events
 
@@ -97,6 +97,10 @@
 
 Phase 1 is complete. Runtime dependencies now explicitly include `packaging` (`>=23.2,<27.0`), and the Redis client constraint is compatible with the selected Kombu Redis transport (`redis>=6.1,<7.0`). The Docker rebuild succeeded for both API and worker images. PostgreSQL, Redis, API, and worker all reached healthy status; the worker log reports ready, and `/health/ready` returned HTTP 200. The test suite and Ruff both pass under Python 3.12.
 
+Phase 1 verified commit: `66438795a02ab21af2806b502ae83d95d863f8e8`.
+
+Phase 2 is complete. Users register and authenticate with Argon2 passwords and HS256 JWTs. API keys are tenant-scoped, SHA-256 hashed, returned only at creation, and revocable. The user and API-key schema is managed by Alembic. Password/JWT/API-key protections, tenant isolation, migrations, and Docker smoke requests were verified.
+
 ## Tests and validation log
 
 - Earlier Phase 1 baseline: `py -3.14 -m pytest` — passed, 9 tests under Python 3.14.5 before Python 3.12 container verification was available — 2026-12-12.
@@ -116,10 +120,24 @@ Phase 1 is complete. Runtime dependencies now explicitly include `packaging` (`>
 - Earlier Phase 1 baseline: Docker Engine access was initially denied; elevated access later succeeded, as recorded above — 2026-12-12.
 - Initial `python -m pytest` and `ruff check .` — could not run under the default Python 3.10 environment because dependencies/Ruff were absent. Dependencies were installed for Python 3.14 to run the validation above — 2026-12-12.
 
+## Phase 2 validation log
+
+- `docker compose up --build -d` — passed; Phase 2 API and worker images rebuilt — 2026-12-12.
+- `docker compose exec -T -e DATABASE_URL=postgresql+psycopg://webhook:webhook@postgres:5432/webhook_test api alembic upgrade head` — passed against `webhook_test` — 2026-12-12.
+- `docker compose exec -T -e DATABASE_URL=postgresql+psycopg://webhook:webhook@postgres:5432/webhook_test api alembic downgrade base` — passed against the isolated test database — 2026-12-12.
+- `docker compose exec -T -e DATABASE_URL=postgresql+psycopg://webhook:webhook@postgres:5432/webhook_test api alembic upgrade head` — passed after downgrade — 2026-12-12.
+- `docker compose exec -T -e DATABASE_URL=postgresql+psycopg://webhook:webhook@postgres:5432/webhook_test api alembic check` — passed; no new upgrade operations detected — 2026-12-12.
+- `docker compose exec -T api alembic upgrade head` — passed; applied the additive Phase 2 schema migration to the configured development database — 2026-12-12.
+- Python 3.12.16 disposable test container with `TEST_DATABASE_URL=.../webhook_test`: `pytest --cov=app --cov-report=term-missing -p no:cacheprovider` — passed, 43 tests, 96% total coverage — 2026-12-12.
+- `py -3.14 -m ruff check .` — passed; all checks passed — 2026-12-12.
+- `py -3.14 -m ruff format --check .` — passed; 53 files already formatted — 2026-12-12.
+- `curl.exe` smoke flow against a temporary API bound to `webhook_test` — register 201, login 200, `/me` 200, create key 201, list 200, key whoami 200, revoke 204, revoked key 401. JWT and raw key were redacted from displayed responses — 2026-12-12.
+- `docker compose ps` — passed; API, worker, PostgreSQL, and Redis were healthy — 2026-12-12.
+
 ## Remaining tasks
 
-- Phase 2 is next; no Phase 2 work has started.
+- Phase 3 is next; no Phase 3 work has started.
 
 ## Known issues
 
-- The GNU Make executable is unavailable in this shell, so targets were checked in the file and the relevant underlying commands were run directly.
+- Starlette emits a deprecation warning for its TestClient integration with `httpx`; tests pass and the project retains its specified `httpx` dependency.
