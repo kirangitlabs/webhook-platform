@@ -59,6 +59,37 @@ services:
       start_period: 15s
     restart: unless-stopped
 
+  beat:
+    build: .
+    command: celery -A app.worker.celery_app:celery_app beat --loglevel=INFO --schedule=/var/lib/celery/celerybeat-schedule
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://webhook:webhook@postgres:5432/webhook}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      SECRET_KEY: ${SECRET_KEY:-replace-with-a-long-random-secret}
+      ENDPOINT_ENCRYPTION_KEY: ${ENDPOINT_ENCRYPTION_KEY:-}
+      ENV: ${ENV:-development}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      CELERY_TIMEZONE: ${CELERY_TIMEZONE:-UTC}
+      DATABASE_POOL_SIZE: ${DATABASE_POOL_SIZE:-5}
+      DATABASE_MAX_OVERFLOW: ${DATABASE_MAX_OVERFLOW:-10}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      worker:
+        condition: service_healthy
+    volumes:
+      - beat_schedule_data:/var/lib/celery
+    healthcheck:
+      test: ["CMD-SHELL", "kill -0 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    stop_grace_period: 30s
+    restart: unless-stopped
+
   mock-receiver:
     image: python:3.12-slim
     profiles: ["dev"]
@@ -74,6 +105,8 @@ services:
         "${MOCK_RECEIVER_STATUS_CODE:-200}",
         "--delay-seconds",
         "${MOCK_RECEIVER_DELAY_SECONDS:-0}",
+        "--retry-after",
+        "${MOCK_RECEIVER_RETRY_AFTER:-}",
       ]
     volumes:
       - ./tools/mock_receiver.py:/mock_receiver.py:ro
@@ -108,3 +141,4 @@ services:
 
 volumes:
   postgres_data:
+  beat_schedule_data:

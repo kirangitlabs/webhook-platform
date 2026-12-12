@@ -2,7 +2,10 @@ FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
-RUN groupadd --system app && useradd --system --gid app --create-home app
+RUN groupadd --system app \
+    && useradd --system --gid app --create-home app \
+    && mkdir -p /var/lib/celery \
+    && chown app:app /var/lib/celery
 COPY pyproject.toml README.md ./
 COPY app ./app
 COPY migrations ./migrations

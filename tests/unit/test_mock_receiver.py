@@ -1,17 +1,24 @@
 """Standalone mock receiver HTTP behavior tests."""
 
 from threading import Thread
+from unittest.mock import Mock
 
 import httpx
 import pytest
+from tools import mock_receiver
 from tools.mock_receiver import MockReceiverServer
 
 
-def _start_receiver(status_code: int = 200, delay_seconds: float = 0.0):
+def _start_receiver(
+    status_code: int = 200,
+    delay_seconds: float = 0.0,
+    retry_after: str | None = None,
+):
     server = MockReceiverServer(
         ("127.0.0.1", 0),
         response_status=status_code,
         delay_seconds=delay_seconds,
+        retry_after=retry_after,
     )
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -56,3 +63,34 @@ def test_receiver_delay_can_trigger_client_timeout() -> None:
             httpx.post(f"{address}/webhook", json={"event": "slow"}, timeout=0.02)
     finally:
         _stop_receiver(server, thread)
+
+
+def test_receiver_can_return_retry_after_header() -> None:
+    server, thread, address = _start_receiver(status_code=429, retry_after="7200")
+    try:
+        response = httpx.post(f"{address}/webhook", json={"event": "rate-limited"})
+    finally:
+        _stop_receiver(server, thread)
+
+    assert response.status_code == 429
+    assert response.headers["Retry-After"] == "7200"
+
+
+def test_main_forwards_retry_after_option(monkeypatch) -> None:
+    server = Mock()
+    monkeypatch.setattr(mock_receiver, "MockReceiverServer", Mock(return_value=server))
+    monkeypatch.setattr(
+        "sys.argv",
+        ["mock_receiver.py", "--status-code", "429", "--retry-after", "7200"],
+    )
+
+    mock_receiver.main()
+
+    mock_receiver.MockReceiverServer.assert_called_once_with(
+        ("127.0.0.1", 9000),
+        response_status=429,
+        delay_seconds=0.0,
+        retry_after="7200",
+    )
+    server.serve_forever.assert_called_once_with()
+    server.server_close.assert_called_once_with()

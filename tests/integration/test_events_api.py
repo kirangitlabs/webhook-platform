@@ -92,8 +92,9 @@ def test_new_event_dispatches_each_delivery_to_webhooks_queue(db_client, monkeyp
 
 def test_event_idempotency_same_payload_mismatch_and_tenant_scope(db_client, db_session) -> None:
     _user_a, token_a = create_authenticated_user(db_client, "idempotency-a@example.com")
-    _user_b, token_b = create_authenticated_user(db_client, "idempotency-b@example.com")
+    user_b_id, token_b = create_authenticated_user(db_client, "idempotency-b@example.com")
     _create_endpoint(db_client, token_a)
+    _create_endpoint(db_client, token_b)
     payload = {"event_type": "order.created", "payload": {"a": 1, "b": 2}}
 
     first = _ingest(db_client, token_a, payload, "event-key-1")
@@ -122,6 +123,32 @@ def test_event_idempotency_same_payload_mismatch_and_tenant_scope(db_client, db_
     assert other_tenant.status_code == 202
     assert other_tenant.json()["id"] != first.json()["id"]
     assert db_session.scalar(select(func.count()).select_from(Event)) == 2
+    deliveries = db_session.scalars(select(Delivery)).all()
+    assert len(deliveries) == 2
+    assert {delivery.user_id for delivery in deliveries} == {
+        UUID(_user_a),
+        UUID(user_b_id),
+    }
+    assert {delivery.event_id for delivery in deliveries} == {
+        UUID(first.json()["id"]),
+        UUID(other_tenant.json()["id"]),
+    }
+
+    # Delivery listing and replay routes are not exposed in this phase; a tenant
+    # cannot use the API to inspect or alter a delivery UUID directly.
+    for method, kwargs in (
+        (db_client.get, {}),
+        (db_client.patch, {"json": {"status": "dead"}}),
+        (db_client.delete, {}),
+    ):
+        assert (
+            method(
+                f"/v1/deliveries/{deliveries[0].id}",
+                headers={"Authorization": f"Bearer {token_b}"},
+                **kwargs,
+            ).status_code
+            == 404
+        )
 
 
 def test_event_without_matching_endpoints_is_persisted_without_deliveries(

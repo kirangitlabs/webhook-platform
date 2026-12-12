@@ -20,10 +20,12 @@ class MockReceiverServer(ThreadingHTTPServer):
         address: tuple[str, int],
         response_status: int = HTTPStatus.OK,
         delay_seconds: float = 0.0,
+        retry_after: str | None = None,
     ) -> None:
         super().__init__(address, MockReceiverHandler)
         self.response_status = response_status
         self.delay_seconds = delay_seconds
+        self.retry_after = retry_after
         self.requests: list[dict[str, Any]] = []
         self.requests_lock = Lock()
 
@@ -69,15 +71,26 @@ class MockReceiverHandler(BaseHTTPRequestHandler):
                 self.server.response_status,
                 response_body,
                 "application/json",
+                headers={"Retry-After": self.server.retry_after}
+                if self.server.retry_after
+                else None,
             )
         except (BrokenPipeError, ConnectionResetError):
             # A caller that intentionally tests a timeout may disconnect before the response.
             return
 
-    def _write_response(self, status_code: int, body: bytes, content_type: str) -> None:
+    def _write_response(
+        self,
+        status_code: int,
+        body: bytes,
+        content_type: str,
+        headers: dict[str, str] | None = None,
+    ) -> None:
         self.send_response(status_code)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 
@@ -91,6 +104,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--port", type=int, default=9000)
     parser.add_argument("--status-code", type=int, default=200)
     parser.add_argument("--delay-seconds", type=float, default=0.0)
+    parser.add_argument("--retry-after", default=None)
     args = parser.parse_args()
     if not 100 <= args.status_code <= 599:
         parser.error("--status-code must be between 100 and 599")
@@ -106,6 +120,7 @@ def main() -> None:
         (args.host, args.port),
         response_status=args.status_code,
         delay_seconds=args.delay_seconds,
+        retry_after=args.retry_after,
     )
     try:
         server.serve_forever()
