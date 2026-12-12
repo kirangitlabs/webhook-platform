@@ -13,7 +13,7 @@
 |---|---|---|
 | P1 | Foundation | [x] done |
 | P2 | Auth and tenancy | [x] done |
-| P3 | Endpoints and events | [ ] pending |
+| P3 | Endpoints and events | [x] done |
 | P4 | Delivery engine | [ ] pending |
 | P5 | Reliability | [ ] pending |
 | P6 | Logs and replay | [ ] pending |
@@ -45,10 +45,11 @@
 
 ### P3 Endpoints and events
 
-- [ ] Endpoint CRUD with generated secret and event filters
-- [ ] Event ingestion
-- [ ] Fan-out into pending deliveries
-- [ ] Tenant isolation tests
+- [x] Endpoint CRUD with one-time secret disclosure and event filters
+- [x] Event ingestion with bounded JSON payloads
+- [x] Atomic fan-out into pending deliveries
+- [x] Persistent tenant-scoped idempotency and mismatch handling
+- [x] Tenant isolation and concurrency tests
 
 ### P4 Delivery engine
 
@@ -77,7 +78,7 @@
 
 ### P7 Hardening
 
-- [ ] Idempotency keys
+- [x] Event-ingestion idempotency keys (implemented in Phase 3)
 - [ ] Rate limiting
 - [ ] SSRF protection
 - [ ] Circuit breaker
@@ -100,6 +101,8 @@ Phase 1 is complete. Runtime dependencies now explicitly include `packaging` (`>
 Phase 1 verified commit: `66438795a02ab21af2806b502ae83d95d863f8e8`.
 
 Phase 2 is complete. Users register and authenticate with Argon2 passwords and HS256 JWTs. API keys are tenant-scoped, SHA-256 hashed, returned only at creation, and revocable. The user and API-key schema is managed by Alembic. Password/JWT/API-key protections, tenant isolation, migrations, and Docker smoke requests were verified.
+
+Phase 3 is complete. Tenant-scoped endpoints support CRUD, event subscriptions, deactivation, and one-time signing-secret disclosure. Endpoint secrets are encrypted at rest with AES-256-GCM under the dedicated `ENDPOINT_ENCRYPTION_KEY`; event ingestion validates bounded JSON payloads, persists idempotency fingerprints, and transactionally fans out pending delivery rows. The secret encryption key must be backed up: losing it makes existing endpoint secrets unrecoverable. Outgoing delivery processing and Celery enqueueing remain Phase 4 work. URL checks reject local hostnames and non-public literal IPs, but DNS rebinding and advanced SSRF defenses remain Phase 7 work.
 
 ## Tests and validation log
 
@@ -134,10 +137,24 @@ Phase 2 is complete. Users register and authenticate with Argon2 passwords and H
 - `curl.exe` smoke flow against a temporary API bound to `webhook_test` — register 201, login 200, `/me` 200, create key 201, list 200, key whoami 200, revoke 204, revoked key 401. JWT and raw key were redacted from displayed responses — 2026-12-12.
 - `docker compose ps` — passed; API, worker, PostgreSQL, and Redis were healthy — 2026-12-12.
 
+## Phase 3 validation log
+
+- `docker compose up --build -d` — passed; API and worker images rebuilt with the AES-GCM dependency — 2026-12-12.
+- `docker compose up -d` with a locally generated persistent `ENDPOINT_ENCRYPTION_KEY` in ignored `.env` — passed; API, worker, PostgreSQL, and Redis reached healthy status — 2026-12-12.
+- `Invoke-WebRequest -UseBasicParsing http://localhost:8000/health/ready` — passed; HTTP 200 — 2026-12-12.
+- `docker compose exec -T -e DATABASE_URL=postgresql+psycopg://webhook:webhook@postgres:5432/webhook_test api alembic upgrade head` — passed against the dedicated test database — 2026-12-12.
+- `docker compose exec -T -e DATABASE_URL=postgresql+psycopg://webhook:webhook@postgres:5432/webhook_test api alembic check` — passed; no new upgrade operations detected — 2026-12-12.
+- Disposable Python 3.12.16 container with `TEST_DATABASE_URL` pointed at `webhook_test`: `pytest -p no:cacheprovider` — passed, 63 tests including endpoint encryption-at-rest, secret disclosure, tenant isolation, fan-out, idempotency mismatch, concurrent requests, and transaction rollback — 2026-12-12.
+- `py -3.14 -m ruff check .` — passed; all checks passed — 2026-12-12.
+- `py -3.14 -m ruff format --check .` — passed; all 67 files formatted — 2026-12-12.
+- `git diff --check` — passed; no whitespace errors — 2026-12-12.
+
 ## Remaining tasks
 
-- Phase 3 is next; no Phase 3 work has started.
+- Phase 4 is next: implement actual outgoing delivery, HMAC signing, attempt logs, and delivery tests.
 
 ## Known issues
 
 - Starlette emits a deprecation warning for its TestClient integration with `httpx`; tests pass and the project retains its specified `httpx` dependency.
+- Endpoint URL validation does not resolve DNS or prevent DNS rebinding; complete SSRF protection remains in Phase 7.
+- Losing `ENDPOINT_ENCRYPTION_KEY` prevents decryption of existing endpoint signing secrets; keep a recoverable secret-manager backup.

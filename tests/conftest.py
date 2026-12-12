@@ -1,9 +1,18 @@
 """Shared HTTP and real-PostgreSQL integration fixtures."""
 
+import base64
+import os
+import secrets
 from collections.abc import Generator
 from pathlib import Path
 
 import pytest
+
+os.environ.setdefault(
+    "ENDPOINT_ENCRYPTION_KEY",
+    base64.urlsafe_b64encode(secrets.token_bytes(32)).decode("ascii"),
+)
+
 from alembic import command
 from alembic.config import Config
 from app.api.deps import get_db
