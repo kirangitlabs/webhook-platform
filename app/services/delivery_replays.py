@@ -6,7 +6,7 @@ import logging
 from datetime import timedelta
 from uuid import UUID, uuid4
 
-from sqlalchemy import func, select
+from sqlalchemy import func, literal, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import AuthenticatedIdentity
@@ -93,8 +93,13 @@ def request_delivery_replays(
             select(User.id).where(User.id == identity.user.id).with_for_update()
         ).scalar_one()
         database_now = db.scalar(select(func.clock_timestamp()))
-        quota_start = database_now - timedelta(
-            seconds=settings.delivery_replay_quota_window_seconds
+        quota_start = db.scalar(
+            select(
+                literal(database_now)
+                - func.make_interval(
+                    0, 0, 0, 0, 0, 0, float(settings.delivery_replay_quota_window_seconds)
+                )
+            )
         )
         quota_count = int(
             db.scalar(

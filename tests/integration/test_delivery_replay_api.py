@@ -197,18 +197,52 @@ def test_replay_cooldown_and_per_delivery_maximum(db_client, db_session, monkeyp
     assert maximum.status_code == 409
 
 
-def test_replay_tenant_rolling_quota_returns_429(db_client, db_session) -> None:
+def test_replay_tenant_rolling_quota_ignores_requests_outside_window(db_client, db_session) -> None:
     user_id, token = create_authenticated_user(db_client, "replay-quota@example.com")
     delivery_id = _create_delivery(db_client, token, "quota")
     _make_replayable(db_session, delivery_id)
+    requested_at = datetime.now(UTC)
     db_session.add_all(
         [
             DeliveryReplay(
                 delivery_id=delivery_id,
                 user_id=UUID(user_id),
+                requested_at=(requested_at - timedelta(hours=2) if index == 0 else requested_at),
                 previous_status="dead",
                 attempt_base=index,
                 reason=f"prior accepted request {index}",
+                source="api",
+                auth_method="jwt",
+            )
+            for index in range(20)
+        ]
+    )
+    db_session.commit()
+    response = db_client.post(
+        f"/v1/deliveries/{delivery_id}/replay",
+        json={"reason": "one more"},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert response.status_code == 202, response.text
+    assert db_session.scalar(select(func.count()).select_from(DeliveryReplay)) == 21
+
+
+def test_replay_tenant_rolling_quota_returns_429_for_requests_inside_window(
+    db_client, db_session
+) -> None:
+    user_id, token = create_authenticated_user(db_client, "replay-quota-full@example.com")
+    delivery_id = _create_delivery(db_client, token, "quota-full")
+    _make_replayable(db_session, delivery_id)
+    requested_at = datetime.now(UTC)
+    db_session.add_all(
+        [
+            DeliveryReplay(
+                delivery_id=delivery_id,
+                user_id=UUID(user_id),
+                requested_at=requested_at,
+                previous_status="dead",
+                attempt_base=index,
+                reason=f"recent accepted request {index}",
                 source="api",
                 auth_method="jwt",
             )
