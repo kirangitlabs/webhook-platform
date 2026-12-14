@@ -1,10 +1,26 @@
 # Webhook Platform
 
-A multi-tenant webhook delivery API built with FastAPI and PostgreSQL. It accepts events, matches them to endpoint subscriptions, and sends signed HTTP requests with durable retry, delivery history, and replay controls.
+Webhook Platform is a multi-tenant API for accepting application events and delivering them to subscribed HTTP endpoints. It records events, delivery attempts, and replay history in PostgreSQL so work can be retried and inspected when a receiver is unavailable.
 
-This portfolio project demonstrates API design, tenant isolation, database-backed background work, and defensive outbound HTTP. It is a development and learning project, not a claim of production readiness.
+## The problem
 
-## The problem and the solution
+Applications often notify other systems with a direct HTTP request. When a receiver is down, that request can fail; without durable state, retries and investigation can lose events or create duplicates. This project demonstrates an API that tracks delivery work and its outcomes across those failures.
+
+## Engineering highlights
+
+- Tenant-scoped authentication and data access, with JWTs, Argon2 password hashes, and revocable API keys.
+- Atomic event ingestion and endpoint fan-out, with tenant-scoped idempotency.
+- PostgreSQL-backed delivery attempts, bounded retries, leases, recovery sweeps, and audited replay.
+- Signed outbound requests, encrypted endpoint secrets, SSRF defenses, and redacted delivery history.
+- A clear separation between API services, PostgreSQL durable state, and Redis/Celery task transport.
+
+## Technology stack
+
+Python 3.12, FastAPI, Pydantic v2, SQLAlchemy 2, psycopg 3, PostgreSQL 16, Alembic, Celery, Redis 7, httpx, PyJWT, argon2-cffi, pytest, respx, Ruff, and Docker Compose.
+
+This is a portfolio and learning project. It is not production-ready and makes no production-readiness claim.
+
+## How the platform handles delivery
 
 Applications often need to notify other systems when something happens. A direct HTTP call can fail when a receiver is unavailable, and repeating calls without tracking can lose events or create duplicates.
 
@@ -22,16 +38,6 @@ Webhook Platform stores each accepted event and its destination deliveries in Po
 - Liveness and PostgreSQL/Redis readiness endpoints.
 - GitHub Actions CI for lint, format, and the full test suite.
 
-## Technology stack
-
-| Area | Tools |
-|---|---|
-| API and validation | Python 3.12, FastAPI, Pydantic v2, pydantic-settings |
-| Data and migrations | Synchronous SQLAlchemy 2, psycopg 3, Alembic, PostgreSQL 16 |
-| Background work | Celery, Redis 7 as the broker, Celery Beat |
-| HTTP and security | httpx/httpcore, PyJWT, argon2-cffi, cryptography |
-| Development and tests | pytest, pytest-cov, respx, Ruff, Docker Compose |
-
 ## Architecture overview
 
 FastAPI routes validate input and delegate to services. PostgreSQL stores application and delivery state. Redis carries Celery messages; it is not the source of truth and Celery results are not stored.
@@ -48,7 +54,34 @@ flowchart LR
     worker -->|Signed HTTP request| receiver[Webhook receiver]
 ```
 
-See [docs/architecture.md](docs/architecture.md) for component responsibilities, detailed flows, and design decisions.
+See [Architecture documentation](docs/architecture.md) for component responsibilities, detailed flows, and design decisions. For a step-by-step Windows walkthrough, see the [demo guide](docs/demo-guide.md).
+
+## Demo walkthrough
+
+The [Windows demo guide](docs/demo-guide.md) walks through the complete flow using PowerShell and a publicly reachable receiver you control:
+
+1. Register a user and log in to obtain a short-lived JWT.
+2. Register an endpoint subscribed to an event type and securely retain its one-time signing secret if needed.
+3. Submit a matching event; the API stores it and creates delivery work.
+4. Celery workers deliver the signed request asynchronously, with PostgreSQL keeping delivery state.
+5. Inspect delivery history and per-attempt results after a receiver returns a retryable failure.
+6. Replay an eligible failed delivery after the receiver recovers, then confirm its successful outcome in the history.
+
+The demo guide covers setup, PowerShell commands, and expected responses. It does not depend on a fabricated hosted demo URL.
+
+## Screenshots / Demo Preview
+
+Screenshots from the end-to-end API walkthrough:
+
+| Preview | Screenshot |
+|---|---|
+| **API documentation** — Swagger UI | ![Swagger UI API documentation](docs/screenshots/01-swagger-api.png) |
+| **Authentication** — Protected `/me` endpoint | ![Authentication and protected me endpoint](docs/screenshots/02-authentication.png) |
+| **Endpoint registration** — Register a webhook destination | ![Webhook endpoint registration](docs/screenshots/03-endpoint-registration.png) |
+| **Event ingestion** — Event accepted by the API | ![Event ingestion response](docs/screenshots/04-event-ingestion.png) |
+| **Delivery status** — Delivery outcome and history | ![Delivery status and history](docs/screenshots/05-delivery-status.png) |
+| **Replay history** — Delivery attempts and replay | ![Delivery attempts and replay history](docs/screenshots/06-replay-history.png) |
+| **Webhook receiver** — Received webhook request | ![External webhook receiver](docs/screenshots/07-webhook-receiver.png) |
 
 ## Webhook delivery lifecycle
 
@@ -265,7 +298,7 @@ python -m ruff format --check .
 git diff --check
 ```
 
-The suite contains unit and PostgreSQL integration tests; the project currently has 270 passing automated tests.
+The suite contains unit and PostgreSQL integration tests; the latest verified full test run passed 271 automated tests.
 
 ## GitHub Actions CI
 
