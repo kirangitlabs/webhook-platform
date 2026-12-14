@@ -134,21 +134,14 @@ def test_event_idempotency_same_payload_mismatch_and_tenant_scope(db_client, db_
         UUID(other_tenant.json()["id"]),
     }
 
-    # Delivery listing and replay routes are not exposed in this phase; a tenant
-    # cannot use the API to inspect or alter a delivery UUID directly.
-    for method, kwargs in (
-        (db_client.get, {}),
-        (db_client.patch, {"json": {"status": "dead"}}),
-        (db_client.delete, {}),
-    ):
-        assert (
-            method(
-                f"/v1/deliveries/{deliveries[0].id}",
-                headers={"Authorization": f"Bearer {token_b}"},
-                **kwargs,
-            ).status_code
-            == 404
-        )
+    foreign_delivery_path = f"/v1/deliveries/{deliveries[0].id}"
+    headers = {"Authorization": f"Bearer {token_b}"}
+    assert db_client.get(foreign_delivery_path, headers=headers).status_code == 404
+    assert (
+        db_client.patch(foreign_delivery_path, headers=headers, json={"status": "dead"}).status_code
+        == 405
+    )
+    assert db_client.delete(foreign_delivery_path, headers=headers).status_code == 405
 
 
 def test_event_without_matching_endpoints_is_persisted_without_deliveries(

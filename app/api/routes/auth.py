@@ -2,7 +2,7 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, get_db
@@ -21,6 +21,7 @@ from app.services.auth import (
     login_user,
     register_user,
 )
+from app.services.rate_limiting import RateLimitUnavailable, check_rate_limit
 
 router = APIRouter()
 
@@ -42,9 +43,32 @@ def register(
 @router.post("/login", response_model=AccessTokenResponse)
 def login(
     payload: LoginRequest,
+    request: Request,
     db: Annotated[Session, Depends(get_db)],
 ) -> AccessTokenResponse:
     """Verify credentials and return a short-lived JWT."""
+    settings = get_settings()
+    client_ip = request.client.host if request.client is not None else "unknown"
+    try:
+        decision = check_rate_limit(
+            db,
+            scope="login_ip",
+            identity=client_ip,
+            limit=settings.login_rate_limit_requests,
+            window_seconds=settings.rate_limit_window_seconds,
+        )
+    except RateLimitUnavailable:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Rate limiting is temporarily unavailable",
+            headers={"Retry-After": "1"},
+        ) from None
+    if not decision.allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many login attempts",
+            headers={"Retry-After": str(decision.retry_after)},
+        )
     try:
         user = login_user(db, payload.email, payload.password)
     except InvalidCredentialsError:
@@ -53,7 +77,6 @@ def login(
             detail="Invalid email or password",
             headers={"WWW-Authenticate": "Bearer"},
         ) from None
-    settings = get_settings()
     return AccessTokenResponse(
         access_token=create_access_token(str(user.id)),
         expires_in=settings.access_token_expire_minutes * 60,

@@ -21,12 +21,14 @@ from app.models.delivery_attempt import DeliveryAttempt
 from app.models.endpoint import Endpoint
 from app.models.event import Event
 from app.services.retry_policy import MAX_ATTEMPTS, RetryDecision, decide_retry
+from app.services.ssrf import pin_httpx_client, post_with_safe_redirects
 
 logger = logging.getLogger(__name__)
 # httpx logs full request URLs at INFO, which can expose tokenized receiver URLs.
 logging.getLogger("httpx").setLevel(logging.WARNING)
 _HTTP_TIMEOUT = httpx.Timeout(connect=3.0, read=10.0, write=5.0, pool=3.0)
 DELIVERY_LEASE_SECONDS = 60
+HTTP_REQUEST_BUDGET_SECONDS = 40
 
 
 def process_delivery(delivery_id: UUID, lease_token: UUID | None = None) -> str:
@@ -58,18 +60,19 @@ def process_delivery(delivery_id: UUID, lease_token: UUID | None = None) -> str:
             if delivery.lease_token is not None and delivery.lease_expires_at > database_now:
                 return delivery.status
 
-        attempt_number = (
-            int(
-                db.scalar(
-                    select(func.coalesce(func.max(DeliveryAttempt.attempt_number), 0)).where(
-                        DeliveryAttempt.delivery_id == delivery.id
-                    )
+        highest_attempt = int(
+            db.scalar(
+                select(func.coalesce(func.max(DeliveryAttempt.attempt_number), 0)).where(
+                    DeliveryAttempt.delivery_id == delivery.id
                 )
-                or 0
             )
-            + 1
+            or 0
         )
-        if attempt_number > MAX_ATTEMPTS:
+        base = delivery.attempt_base
+        attempt_number = max(highest_attempt, base) + 1
+        cycle = attempt_number - base
+        replay_generation = delivery.replay_count
+        if cycle > MAX_ATTEMPTS:
             delivery.status = "dead"
             delivery.next_attempt_at = None
             delivery.lease_token = None
@@ -80,6 +83,8 @@ def process_delivery(delivery_id: UUID, lease_token: UUID | None = None) -> str:
 
         # Fail before claiming or recording an attempt if stored data cannot be prepared.
         secret = decrypt_endpoint_secret(endpoint.signing_secret_encrypted, endpoint.id)
+        endpoint_url = endpoint.url
+        claimed_delivery_id = delivery.id
         body = json.dumps(
             event.payload,
             ensure_ascii=False,
@@ -88,6 +93,7 @@ def process_delivery(delivery_id: UUID, lease_token: UUID | None = None) -> str:
         ).encode("utf-8")
         now = utc_now()
         claim_started_at = db.scalar(select(func.now()))
+        lease_deadline_monotonic = time.monotonic() + DELIVERY_LEASE_SECONDS
         if lease_token is not None and delivery.lease_expires_at <= claim_started_at:
             logger.info("delivery_task_stale delivery_id=%s", delivery_id)
             return "stale"
@@ -108,16 +114,30 @@ def process_delivery(delivery_id: UUID, lease_token: UUID | None = None) -> str:
         delivery.next_attempt_at = lease_expires_at
         delivery.updated_at = now
         db.add(attempt)
+        db.flush()
+        attempt_id = attempt.id
         # Persist lease and attempt atomically before making the external request.
         db.commit()
 
-        if not _has_active_lease(db, delivery.id, claim_token):
-            attempt.completed_at = utc_now()
-            attempt.outcome = "stale_worker"
-            attempt.error_category = "stale_worker"
-            attempt.error_message = "Lease expired before request"
+        if not _has_active_lease(db, claimed_delivery_id, claim_token, replay_generation):
+            db.execute(
+                update(DeliveryAttempt)
+                .where(
+                    DeliveryAttempt.id == attempt_id,
+                    DeliveryAttempt.outcome == "in_progress",
+                )
+                .values(
+                    completed_at=utc_now(),
+                    outcome="stale_worker",
+                    error_category="stale_worker",
+                    error_message="Lease expired before request",
+                )
+            )
             db.commit()
             return "stale"
+        db.commit()
+        # Release the checked-out connection as well as the transaction for HTTP.
+        db.close()
 
         timestamp = str(int(time.time()))
         signature = hmac.new(
@@ -128,20 +148,37 @@ def process_delivery(delivery_id: UUID, lease_token: UUID | None = None) -> str:
         headers = {
             "Content-Type": "application/json",
             "X-Webhook-Signature": f"t={timestamp},v1={signature}",
-            "X-Webhook-Delivery-Id": str(delivery.id),
+            "X-Webhook-Delivery-Id": str(claimed_delivery_id),
         }
         started = time.perf_counter()
+        request_deadline = min(
+            time.monotonic() + HTTP_REQUEST_BUDGET_SECONDS,
+            lease_deadline_monotonic - 5.0,
+        )
         try:
-            with httpx.Client(timeout=_HTTP_TIMEOUT) as client:
-                with client.stream("POST", endpoint.url, content=body, headers=headers) as response:
-                    response_status_code = response.status_code
-                    retry_after = response.headers.get("Retry-After")
+            with httpx.Client(
+                timeout=_HTTP_TIMEOUT,
+                follow_redirects=False,
+                trust_env=False,
+            ) as client:
+                pin_httpx_client(client, deadline=request_deadline)
+                response = post_with_safe_redirects(
+                    client,
+                    endpoint_url,
+                    content=body,
+                    headers=headers,
+                    deadline=request_deadline,
+                    timeout_cap=_HTTP_TIMEOUT,
+                )
+                response_status_code = response.status_code
+                retry_after = response.headers.get("Retry-After")
+                response.close()
         except httpx.HTTPError as exc:
             duration_ms = (time.perf_counter() - started) * 1000
             error_category = _error_category(exc)
             completed_at = utc_now()
             decision = decide_retry(
-                attempt_number=attempt_number,
+                attempt_number=cycle,
                 error_category=error_category,
                 now=completed_at,
                 uniform=random.uniform,
@@ -149,10 +186,10 @@ def process_delivery(delivery_id: UUID, lease_token: UUID | None = None) -> str:
             status, next_attempt_at = _next_state(decision, completed_at)
             result = _finalize_attempt(
                 db=db,
-                attempt=attempt,
-                delivery=delivery,
+                attempt_id=attempt_id,
                 delivery_id=delivery_id,
                 claim_token=claim_token,
+                replay_generation=replay_generation,
                 completed_at=completed_at,
                 duration_ms=duration_ms,
                 outcome="network_error",
@@ -177,7 +214,7 @@ def process_delivery(delivery_id: UUID, lease_token: UUID | None = None) -> str:
             outcome, error_category, error_message = "succeeded", None, None
         else:
             decision = decide_retry(
-                attempt_number=attempt_number,
+                attempt_number=cycle,
                 status_code=response_status_code,
                 retry_after=retry_after,
                 now=completed_at,
@@ -190,10 +227,10 @@ def process_delivery(delivery_id: UUID, lease_token: UUID | None = None) -> str:
 
         result = _finalize_attempt(
             db=db,
-            attempt=attempt,
-            delivery=delivery,
+            attempt_id=attempt_id,
             delivery_id=delivery_id,
             claim_token=claim_token,
+            replay_generation=replay_generation,
             completed_at=completed_at,
             duration_ms=duration_ms,
             response_status_code=response_status_code,
@@ -221,10 +258,10 @@ def _next_state(decision: RetryDecision, completed_at: datetime) -> tuple[str, d
 def _finalize_attempt(
     *,
     db: Session,
-    attempt: DeliveryAttempt,
-    delivery: Delivery,
+    attempt_id: UUID,
     delivery_id: UUID,
     claim_token: UUID,
+    replay_generation: int,
     completed_at: datetime,
     duration_ms: float,
     outcome: str,
@@ -234,18 +271,15 @@ def _finalize_attempt(
     next_attempt_at: datetime | None,
     response_status_code: int | None = None,
 ) -> str:
-    attempt.completed_at = completed_at
-    attempt.response_status_code = response_status_code
-    attempt.response_duration_ms = duration_ms
-    attempt.outcome = outcome
-    attempt.error_category = error_category
-    attempt.error_message = error_message
+    # Lock first, then use PostgreSQL's wall clock after any lock wait.
+    db.execute(select(Delivery.id).where(Delivery.id == delivery_id).with_for_update()).first()
     result = db.execute(
         update(Delivery)
         .where(
             Delivery.id == delivery_id,
             Delivery.lease_token == claim_token,
-            Delivery.lease_expires_at > func.now(),
+            Delivery.replay_count == replay_generation,
+            Delivery.lease_expires_at > func.clock_timestamp(),
         )
         .values(
             status=status,
@@ -256,18 +290,26 @@ def _finalize_attempt(
         )
         .execution_options(synchronize_session=False)
     )
-    if result.rowcount != 1:
-        # Keep the attempt history, but never let an expired/replaced claim mutate state.
-        attempt.outcome = "stale_worker"
-        db.commit()
-        return "stale"
-    delivery.status = status
-    delivery.next_attempt_at = next_attempt_at
-    delivery.lease_token = None
-    delivery.lease_expires_at = None
-    delivery.updated_at = completed_at
+    owned = result.rowcount == 1
+    attempt_update = db.execute(
+        update(DeliveryAttempt)
+        .where(
+            DeliveryAttempt.id == attempt_id,
+            DeliveryAttempt.outcome == "in_progress",
+        )
+        .values(
+            completed_at=completed_at,
+            response_status_code=response_status_code,
+            response_duration_ms=duration_ms,
+            outcome=outcome if owned else "stale_worker",
+            error_category=error_category if owned else "stale_worker",
+            error_message=error_message if owned else None,
+        )
+    )
+    if owned and attempt_update.rowcount != 1:
+        logger.warning("delivery_attempt_already_closed delivery_id=%s", delivery_id)
     db.commit()
-    return status
+    return status if owned else "stale"
 
 
 def _load_delivery_for_update(
@@ -288,17 +330,21 @@ def _load_delivery_for_update(
     return row if row is not None else (None, None, None)
 
 
-def _has_active_lease(db: Session, delivery_id: UUID, lease_token: UUID) -> bool:
-    return (
+def _has_active_lease(
+    db: Session, delivery_id: UUID, lease_token: UUID, replay_generation: int
+) -> bool:
+    active = (
         db.scalar(
             select(Delivery.id).where(
                 Delivery.id == delivery_id,
                 Delivery.lease_token == lease_token,
-                Delivery.lease_expires_at > func.now(),
+                Delivery.replay_count == replay_generation,
+                Delivery.lease_expires_at > func.clock_timestamp(),
             )
         )
         is not None
     )
+    return active
 
 
 def _error_category(error: httpx.HTTPError) -> str:

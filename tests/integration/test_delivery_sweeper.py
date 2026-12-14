@@ -1,5 +1,6 @@
 """PostgreSQL-backed delivery sweeper selection and concurrency tests."""
 
+import socket
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
@@ -28,6 +29,19 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
 from tests.integration.helpers import create_authenticated_user
+
+
+@pytest.fixture(autouse=True)
+def public_mock_receiver_dns(monkeypatch):
+    original_getaddrinfo = socket.getaddrinfo
+
+    def resolve(host, port, *args, **kwargs):
+        if host.endswith(".example.test"):
+            return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("8.8.8.8", port))]
+        return original_getaddrinfo(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+
 
 RECEIVER_URL = "https://receiver.example.test/sweep-hook"
 

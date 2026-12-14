@@ -23,6 +23,13 @@ class Settings(BaseSettings):
     database_pool_size: int = 5
     database_max_overflow: int = 10
     event_payload_max_bytes: int = Field(default=262144, ge=1024, le=1048576)
+    delivery_replay_cooldown_seconds: int = Field(default=60, ge=0)
+    delivery_replay_max_per_delivery: int = Field(default=5, ge=1)
+    delivery_replay_tenant_quota: int = Field(default=20, ge=1)
+    delivery_replay_quota_window_seconds: int = Field(default=3600, ge=1)
+    rate_limit_window_seconds: int = Field(default=60, ge=1)
+    login_rate_limit_requests: int = Field(default=10, ge=1)
+    event_rate_limit_requests: int = Field(default=120, ge=1)
 
 
 @lru_cache

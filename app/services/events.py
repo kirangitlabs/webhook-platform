@@ -65,14 +65,10 @@ def ingest_event(
     idempotency_key: str | None,
 ) -> EventIngestionResult:
     """Persist an event and all matching pending deliveries atomically."""
+    existing = find_idempotent_event_result(db, user_id, event_type, payload, idempotency_key)
+    if existing is not None:
+        return existing
     fingerprint = _payload_hash(event_type, payload)
-    if idempotency_key is not None:
-        existing_query = user_owned(
-            select(Event).where(Event.idempotency_key == idempotency_key), Event, user_id
-        )
-        existing = db.scalar(existing_query)
-        if existing is not None:
-            return _existing_result(db, user_id, existing, fingerprint)
 
     endpoint_query = user_owned(
         select(Endpoint).where(Endpoint.is_active.is_(True)), Endpoint, user_id
@@ -126,3 +122,22 @@ def ingest_event(
                 type(exc).__name__,
             )
     return EventIngestionResult(event=event, pending_deliveries=len(matching), created=True)
+
+
+def find_idempotent_event_result(
+    db: Session,
+    user_id: UUID,
+    event_type: str,
+    payload: dict[str, object],
+    idempotency_key: str | None,
+) -> EventIngestionResult | None:
+    """Return an existing tenant idempotency result without creating a new event."""
+    if idempotency_key is None:
+        return None
+    existing_query = user_owned(
+        select(Event).where(Event.idempotency_key == idempotency_key), Event, user_id
+    )
+    existing = db.scalar(existing_query)
+    if existing is None:
+        return None
+    return _existing_result(db, user_id, existing, _payload_hash(event_type, payload))

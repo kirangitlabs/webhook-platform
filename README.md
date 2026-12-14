@@ -1,127 +1,182 @@
 # Webhook Platform
 
-A multi-tenant webhook API. Phases 1-3 provide the foundation, authentication, endpoint management, and event ingestion; Phase 4 sends signed HTTP deliveries through Celery and records each delivery attempt.
+A multi-tenant webhook delivery API built with FastAPI and PostgreSQL. It accepts events, matches them to endpoint subscriptions, and delivers signed HTTP requests with durable retries, delivery logs, and replay controls. The project is intended as a readable portfolio example of authentication, tenant isolation, database-backed job state, and reliable background processing.
 
-## Stack and run
+## Features
 
-Python 3.12, FastAPI, Pydantic v2, SQLAlchemy 2, PostgreSQL 16, Redis 7, Celery, and Alembic. Copy `.env.example` to `.env`, set a unique `SECRET_KEY`, then run `docker compose up --build`. This starts the API, worker, one Celery Beat scheduler, PostgreSQL, and Redis. The API listens on port 8000. Run only one Beat instance for a deployment.
+- JWT authentication, Argon2 password hashing, and revocable API keys whose raw values are shown only once.
+- Tenant-scoped endpoint management, event ingestion, and persistent idempotency keys.
+- HMAC-signed webhook requests and encrypted endpoint signing secrets.
+- Celery workers with application-managed retry policy, PostgreSQL leases, fencing, and a periodic database sweeper.
+- Tenant-scoped delivery and attempt history, safe error redaction, keyset pagination, and single, bulk, and event-level replay.
+- PostgreSQL-backed fixed-window rate limits for login attempts and new event ingestion.
+- Liveness and dependency readiness endpoints.
 
-Generate a signing key with:
+## Technology
 
-```sh
-python -c "import secrets; print(secrets.token_urlsafe(64))"
+Python 3.12, FastAPI, Pydantic v2 and pydantic-settings, SQLAlchemy 2, psycopg 3, Alembic, PostgreSQL 16, Redis 7, Celery, httpx/httpcore, PyJWT, argon2-cffi, pytest, respx, and Ruff. PostgreSQL is the source of truth for delivery state; Redis carries Celery messages.
+
+## Architecture and layout
+
+HTTP routes validate requests and call services; services implement business rules and use SQLAlchemy models. Pydantic schemas define request and response shapes. Celery worker tasks call the delivery service, while the PostgreSQL sweeper recovers due work and expired leases. Alembic owns schema changes.
+
+```text
+app/
+  api/routes/       FastAPI route handlers
+  core/             Settings, security, time, logging, and redaction
+  db/               SQLAlchemy session and model registry
+  models/           PostgreSQL entities
+  schemas/          Validated API request and response models
+  services/         Authentication, endpoint, event, delivery, and replay logic
+  worker/           Celery application and tasks
+migrations/         Alembic configuration and revisions
+tests/              Unit and PostgreSQL integration tests
+tools/              Development mock webhook receiver
+docker-compose.yml  API/worker/Beat plus PostgreSQL and Redis services
 ```
 
-Generate a separate endpoint encryption key with:
+## Windows 11 local setup
 
-```sh
-python -c "import base64,secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())"
+Install Python 3.12 and Docker Desktop, start Docker Desktop, and use PowerShell from the repository directory. Docker Compose uses the `postgres` service (PostgreSQL 16) and `redis` service (Redis 7). Their ports are published on loopback so Python processes on Windows can connect. The `api`, `worker`, and `beat` services are available when running the full Compose stack.
+
+On a fresh clone, copy the included local-development defaults to create `.env`, then replace the example secret values with development secrets. `.env.example` contains usable local-development defaults as well as example secret values; it is not exclusively placeholders. Do not commit `.env`.
+
+```powershell
+Copy-Item .env.example .env
 ```
 
-Set this value as `ENDPOINT_ENCRYPTION_KEY`. It is a dedicated AES-256-GCM key and must not equal `SECRET_KEY`. Endpoint signing secrets are encrypted in PostgreSQL and returned only by endpoint creation. Losing or changing this key makes existing endpoint secrets undecryptable; restore the original key from your secret manager backup before starting the application. The app fails startup if the key is missing or invalid.
+Generate independent secret values with:
 
-`ACCESS_TOKEN_EXPIRE_MINUTES` controls JWT lifetime (default: 30). The app rejects short or example `SECRET_KEY` values outside development and test environments. `TEST_DATABASE_URL` must point to a separate PostgreSQL database reserved for tests; never use the development database for destructive migration checks.
-
-## Authentication API
-
-- `POST /v1/auth/register` — register with email and a password of at least 10 characters.
-- `POST /v1/auth/login` — exchange credentials for a bearer access token.
-- `GET /v1/auth/me` — return the authenticated user.
-
-```sh
-curl -X POST http://localhost:8000/v1/auth/register \
-  -H 'Content-Type: application/json' \
-  -d '{"email":"<EMAIL>","password":"<PASSWORD>"}'
-
-curl -X POST http://localhost:8000/v1/auth/login \
-  -H 'Content-Type: application/json' \
-  -d '{"email":"<EMAIL>","password":"<PASSWORD>"}'
-
-curl http://localhost:8000/v1/auth/me \
-  -H 'Authorization: Bearer <ACCESS_TOKEN>'
+```powershell
+py -3.12 -c "import secrets; print(secrets.token_urlsafe(64))"
+py -3.12 -c "import base64,secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())"
 ```
 
-## API keys
+Use the first value for `SECRET_KEY` and the second for `ENDPOINT_ENCRYPTION_KEY`. The encryption key must remain stable: losing it prevents decrypting stored endpoint signing secrets. `.env.example` lists supported environment variables and local-development defaults. Its database and Redis URLs use Compose hostnames; the following local-Python commands override those with loopback addresses for the current PowerShell session.
 
-- `POST /v1/api-keys` — create a named API key. Its raw value is returned once.
-- `GET /v1/api-keys` — list keys owned by the bearer-authenticated user.
-- `DELETE /v1/api-keys/<KEY_ID>` — revoke a key; repeated revocation is safe.
-- `GET /v1/api-key/whoami` — diagnostic endpoint that confirms the user and key ID for `X-API-Key` authentication.
+### Create and activate the virtual environment
 
-```sh
-curl -X POST http://localhost:8000/v1/api-keys \
-  -H 'Authorization: Bearer <ACCESS_TOKEN>' \
-  -H 'Content-Type: application/json' \
-  -d '{"name":"<KEY_NAME>"}'
-
-curl http://localhost:8000/v1/api-key/whoami \
-  -H 'X-API-Key: <RAW_API_KEY>'
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install -e ".[dev]"
 ```
 
-## Database, tests, and lint
+If PowerShell blocks activation, use `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` in that PowerShell window, then activate again.
 
-Run migrations with `alembic upgrade head`. Run `alembic downgrade base` only against a disposable database. Set `TEST_DATABASE_URL` to that separate test database before running `pytest --cov=app`; the integration fixture applies migrations and rolls each test back. Run `ruff check .` and `ruff format --check .` for lint and formatting checks.
+### Start PostgreSQL and Redis
 
-## Security decisions
-
-- Passwords use Argon2 because it is a password hashing function designed to make offline guessing expensive.
-- API keys contain high-entropy random secrets, so SHA-256 gives a fast, fixed-length digest for lookup verification without storing the raw key.
-- Cross-tenant key access returns 404 so the API does not disclose whether another user's key exists.
-
-Passwords, JWTs, raw API keys, and signing secrets are never written to application logs.
-
-## Endpoints and events
-
-- `POST /v1/endpoints` creates an endpoint; its signing secret is returned once. `GET /v1/endpoints`, `GET /v1/endpoints/<ID>`, `PATCH /v1/endpoints/<ID>`, and `DELETE /v1/endpoints/<ID>` manage only the authenticated user's endpoints. Delete deactivates the endpoint.
-- `POST /v1/events` accepts an `event_type` and object `payload`, persists the event and one pending delivery per active matching endpoint, and returns `202`. An optional `Idempotency-Key` is unique per tenant. Repeating the key with an identical request returns the existing event with `200`; reusing it for different content returns `409`.
-- Endpoint subscriptions are `event_types`; `null` means subscribe to all event types. Event payloads are limited by `EVENT_PAYLOAD_MAX_BYTES` (default 262144, maximum 1048576).
-
-Endpoint URL checks require HTTP or HTTPS and reject credentials, fragments, local hostnames, and non-public literal IP addresses. DNS resolution/rebinding and other advanced SSRF defenses are deferred to Phase 7; only register trusted destination URLs.
-
-## Delivery engine
-
-Newly committed deliveries are queued to Celery's `webhooks` queue. The worker sends the event JSON, signs those exact bytes with `X-Webhook-Signature: t=<unix>,v1=<hmac_sha256(secret, "<t>.<raw_body>")>`, and includes a stable `X-Webhook-Delivery-Id` header. Each outgoing attempt is stored in `delivery_attempts` with its number, timestamps, response code or safe error category, duration, and outcome. Retry times and terminal `dead` states are stored in PostgreSQL. Celery Beat runs the database sweeper every 10 seconds; the sweeper claims due rows with `SKIP LOCKED`, then publishes token-bearing delivery tasks to Redis.
-
-### Retry and recovery behavior
-
-Timeouts, connection failures, HTTP 408, 425, 429, and 5xx responses are retryable. Redirects and other 4xx responses are terminal. Retry delays use exponential backoff with equal jitter: the first retry is scheduled 15-30 seconds after failure, the cap doubles for each attempt to a maximum of one hour, and `Retry-After` on HTTP 429 can extend the delay up to that one-hour cap. The policy allows at most 8 total attempts, including the first. Permanent failures and exhausted retries transition the delivery to `dead`.
-
-PostgreSQL stores the retry due time, delivery status, and expiring lease. Beat only triggers sweeps; the sweeper claims bounded batches with `FOR UPDATE SKIP LOCKED` before publishing to Redis. A failed publication or worker crash leaves the durable row recoverable after its lease expires. Lease-token fencing prevents a stale task from changing newer state. Delivery is at least once: if a receiver accepts a POST and the worker crashes before recording success, a later retry can POST again. `X-Webhook-Delivery-Id` stays identical across attempts; receivers that need deduplication should persist that ID and apply the event once.
-
-### Celery Beat and scheduled retries
-
-The Compose `beat` service is a separate process from the worker. Its schedule is configured in `app/worker/celery_app.py`; the persistent scheduler state is stored in the `beat_schedule_data` volume. Beat only triggers sweeps. PostgreSQL holds retry due times and leases, so after Beat or Redis restarts, a later sweep can find due or expired work again.
-
-Start or stop Beat independently:
-
-```sh
-docker compose up -d beat
-docker compose stop beat
-docker compose start beat
-docker compose logs -f beat
+```powershell
+docker compose up -d postgres redis
+docker compose ps
 ```
 
-Run exactly one Beat instance for this deployment. Multiple Beat schedulers can publish duplicate sweeps; PostgreSQL row locks and lease tokens protect deliveries, but duplicate scheduling adds unnecessary work.
+Wait until both services report healthy. Keep Docker Desktop running while using the local API. The default Compose database is `webhook` with user/password `webhook`, suitable only for local development.
 
-To verify automatic retry dispatch with the development receiver, start it with HTTP 503 (in PowerShell, set `$env:MOCK_RECEIVER_STATUS_CODE='503'` before the Compose command):
+### Configure host connections and migrate
 
-```sh
-docker compose --profile dev up -d mock-receiver
+Set connection URLs for local Python tools. These overrides do not edit `.env` and apply only to the current PowerShell window:
+
+```powershell
+$env:DATABASE_URL = "postgresql+psycopg://webhook:webhook@localhost:5432/webhook"
+$env:REDIS_URL = "redis://localhost:6379/0"
+$env:TEST_DATABASE_URL = "postgresql+psycopg://webhook:webhook@localhost:5432/webhook_test"
+docker compose stop api worker beat
+python -m alembic upgrade head
 ```
 
-Register an endpoint for `http://mock-receiver:9000/webhook` and submit an event. Inspect `docker compose logs -f beat worker` and `http://127.0.0.1:9000/requests`. A retryable 503 gets a PostgreSQL due time; within the 15–30 second first backoff plus one 10-second sweep interval, Beat should trigger another receiver request without manually invoking the sweeper. The database records a separate `delivery_attempts` row for each POST.
+Stop old API/worker/Beat processes before applying schema changes. The migration command creates/updates the configured development database. Run it again after pulling schema changes. Keep `TEST_DATABASE_URL` pointed at a separate disposable test database; the integration suite applies migrations there and must never target the development database.
 
-## Local mock webhook receiver
+### Start FastAPI and open the docs
 
-For development, start the isolated Compose receiver with `docker compose --profile dev up -d mock-receiver`. It binds the host port on loopback only. Configure a test endpoint in the API to POST to `http://mock-receiver:9000/webhook`; inspect captured request count and synthetic headers at `http://127.0.0.1:9000/requests`. Set `MOCK_RECEIVER_STATUS_CODE` to simulate responses such as 200, 422, 429, or 503, `MOCK_RECEIVER_RETRY_AFTER` to add a `Retry-After` response header, and `MOCK_RECEIVER_DELAY_SECONDS` to simulate a slow receiver. The profile is opt-in and is not started by the production Compose command.
+In the same activated PowerShell window with the local connection variables set:
 
-For a 429 cap check, set `MOCK_RECEIVER_STATUS_CODE=429` and `MOCK_RECEIVER_RETRY_AFTER=7200` before starting/recreating the receiver. Submit an event and inspect the delivery's PostgreSQL `next_attempt_at`; it should be about one hour in the future, not two hours. For an end-to-end retry check, start with status 503, submit an event, then change the receiver to 200 before the first retry due time. Watch `docker compose logs -f beat worker`; expect attempt 1 to retry and a later attempt to succeed. To keep a max-attempt test local and quick, use the PostgreSQL integration test, which advances persisted due times rather than waiting through production backoff windows.
-
-Inspect recent delivery status and attempt counts without selecting payloads, URLs, or secrets:
-
-```sh
-docker compose exec -T postgres psql -U webhook -d webhook -c \
-  "SELECT d.status, count(a.id) AS attempts, round(extract(epoch FROM (d.next_attempt_at - now()))) AS seconds_until_retry FROM deliveries d LEFT JOIN delivery_attempts a ON a.delivery_id = d.id WHERE d.created_at > now() - interval '30 minutes' GROUP BY d.id, d.status, d.next_attempt_at ORDER BY d.status"
+```powershell
+python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000 --no-proxy-headers
 ```
 
-Alternatively, run `python tools/mock_receiver.py --port 9001 --status-code 200` directly on the host; this standalone mode defaults to binding `127.0.0.1`.
+Open Swagger UI at [http://localhost:8000/docs](http://localhost:8000/docs). OpenAPI JSON is at `http://localhost:8000/openapi.json`; liveness and readiness are `/health` and `/health/ready`. Swagger operations include request and response models generated from the Pydantic schemas.
+
+The local API command starts only FastAPI. To process queued webhook requests and scheduled retries, open a second PowerShell window without the host `DATABASE_URL` and `REDIS_URL` overrides, then start the Compose `worker` and single-instance `beat` services. Compose uses its `postgres` and `redis` service hostnames inside containers:
+
+```powershell
+docker compose up -d --build worker beat
+```
+
+Or run the entire containerized application with `docker compose up --build -d` after configuring `.env` for Compose hostnames. Run exactly one Beat instance.
+
+### Stop services
+
+Stop containers without deleting database data or named volumes:
+
+```powershell
+# In the uvicorn window, press Ctrl+C.
+# In the PowerShell window used for Compose:
+docker compose stop api worker beat postgres redis
+```
+
+`docker compose stop postgres redis` stops only infrastructure. `docker compose down` removes the containers and network but retains named data volumes unless `--volumes` is explicitly supplied. Do not use volume removal if you need the local database contents.
+
+## Tests, lint, and migrations
+
+With PostgreSQL running, the test URL set to a dedicated test database, and the virtual environment active:
+
+```powershell
+python -m pytest
+python -m ruff check .
+python -m ruff format --check .
+python -m alembic check
+git diff --check
+```
+
+The integration fixture upgrades the dedicated `TEST_DATABASE_URL`. Alembic `check` compares the current database schema with model metadata. It requires the database URL and database to be reachable.
+
+## Request rate limits
+
+The API uses PostgreSQL-backed atomic fixed-window counters shared by all API processes. Login is limited by the direct TCP client IP and counts every attempt, including invalid credentials. New event ingestion is limited by authenticated user ID. A matching event idempotency replay is resolved before consuming a new-event allowance. Both bundled Uvicorn commands disable proxy-header handling, so the limiter sees the direct socket peer and ignores client-supplied forwarding headers. Deploy behind a proxy only after adding an explicit trusted-proxy policy.
+
+Defaults are 10 login attempts and 120 new event submissions per 60-second fixed window. Configure them with `LOGIN_RATE_LIMIT_REQUESTS`, `EVENT_RATE_LIMIT_REQUESTS`, and `RATE_LIMIT_WINDOW_SECONDS`. A limited request receives HTTP 429 and a `Retry-After` header containing the remaining whole seconds in the current window. If PostgreSQL cannot safely update a counter, the request fails closed with HTTP 503 and `Retry-After: 1`; rate limiting is never silently bypassed. Counter keys are stored as SHA-256 hashes, and expired window rows are opportunistically removed as later requests arrive.
+
+The current Phase 7 scope defers the circuit breaker and secret rotation. Delivery already has persistent retry, lease, and recovery behavior, while secret replacement needs a receiver coordination/overlap policy; both add operational state beyond the approved hardening goal for this portfolio iteration.
+
+## API overview and example requests
+
+All `/v1` endpoints require authentication unless stated otherwise. Use a JWT in `Authorization: Bearer <ACCESS_TOKEN>` or an API key in `X-API-Key`; delivery log and replay routes support either method. Authentication, key management, endpoints, event ingestion, delivery logs, and replay operations are grouped in Swagger by tag.
+
+| Method and path | Purpose |
+|---|---|
+| `GET /health`, `GET /health/ready` | Liveness and PostgreSQL/Redis readiness |
+| `POST /v1/auth/register`, `POST /v1/auth/login`, `GET /v1/auth/me` | Account and JWT lifecycle |
+| `POST /v1/api-keys`, `GET /v1/api-keys`, `DELETE /v1/api-keys/{key_id}` | Create, list, and revoke API keys |
+| `POST /v1/endpoints`, `GET /v1/endpoints`, `GET/PATCH/DELETE /v1/endpoints/{endpoint_id}` | Manage tenant webhook destinations |
+| `POST /v1/events` | Persist an event and fan it out to matching active endpoints |
+| `GET /v1/deliveries`, `GET /v1/deliveries/{id}`, `GET /v1/deliveries/{id}/attempts` | Browse tenant delivery and attempt history |
+| `POST /v1/deliveries/{id}/replay`, `POST /v1/deliveries/replay`, `POST /v1/events/{id}/replay` | Request single, bulk, or event-level replay |
+
+Register, then log in and copy the returned access token:
+
+```powershell
+$body = @{ email = "developer@example.com"; password = "a-long-local-password" } | ConvertTo-Json
+Invoke-RestMethod -Method Post -Uri http://localhost:8000/v1/auth/register -ContentType "application/json" -Body $body
+$login = Invoke-RestMethod -Method Post -Uri http://localhost:8000/v1/auth/login -ContentType "application/json" -Body $body
+$token = $login.access_token
+$headers = @{ Authorization = "Bearer $token" }
+```
+
+Create an endpoint subscribed to `order.created`, then send an event with an optional idempotency key:
+
+```powershell
+$endpoint = @{ url = "https://webhook.site/your-test-url"; name = "Local demo"; event_types = @("order.created") } | ConvertTo-Json
+Invoke-RestMethod -Method Post -Uri http://localhost:8000/v1/endpoints -Headers $headers -ContentType "application/json" -Body $endpoint
+$event = @{ event_type = "order.created"; payload = @{ order_id = "ord_123"; total = 25.5 } } | ConvertTo-Json -Depth 5
+Invoke-RestMethod -Method Post -Uri http://localhost:8000/v1/events -Headers ($headers + @{ "Idempotency-Key" = "order-demo-001" }) -ContentType "application/json" -Body $event
+```
+
+Endpoint creation returns `signing_secret` once. Store it securely. Webhook URLs are checked again at delivery: every DNS answer must be public, and new sockets connect to a validated numeric address while retaining the hostname for TLS verification and the HTTP Host header. Redirects are followed manually and each target is checked; environment proxies are disabled for delivery. Delivery is at least once, so receivers should deduplicate using the stable `X-Webhook-Delivery-Id` header.
+
+Delivery logs accept filters including repeatable `status`, `endpoint_id`, `event_id`, `event_type`, `created_from`, `created_to`, `limit` (maximum 100), and an opaque `cursor`. Replay accepts an optional reason and `Idempotency-Key`; ineligible deliveries return item-level rejections for bulk/event requests. Responses intentionally omit payloads, endpoint URLs, credentials, and lease tokens.
+
+## GitHub and secret handling
+
+`.gitignore` excludes `.env` (while allowing `.env.example`), virtual environments, Python/test/lint caches, coverage output, build artifacts, and IDE settings. Keep real database passwords, JWT keys, endpoint encryption keys, API keys, and webhook signing secrets out of source control and logs. Review `git status` before publishing and commit only files you intend to share.

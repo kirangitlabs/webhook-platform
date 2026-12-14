@@ -90,6 +90,9 @@ def db_client(db_connection, monkeypatch: pytest.MonkeyPatch) -> Generator[TestC
         "app.services.events.enqueue_delivery",
         lambda *args, **kwargs: None,
     )
+    monkeypatch.setattr(
+        "app.services.delivery_replays.enqueue_delivery", lambda *args, **kwargs: None
+    )
 
     def override_get_db() -> Generator[Session, None, None]:
         db = Session(

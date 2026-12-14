@@ -22,6 +22,8 @@ class Base(DeclarativeBase):
 from app.models import api_key as _api_key  # noqa: E402,F401
 from app.models import delivery as _delivery  # noqa: E402,F401
 from app.models import delivery_attempt as _delivery_attempt  # noqa: E402,F401
+from app.models import delivery_replay as _delivery_replay  # noqa: E402,F401
 from app.models import endpoint as _endpoint  # noqa: E402,F401
 from app.models import event as _event  # noqa: E402,F401
+from app.models import rate_limit_counter as _rate_limit_counter  # noqa: E402,F401
 from app.models import user as _user  # noqa: E402,F401

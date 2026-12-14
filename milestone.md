@@ -6,6 +6,7 @@
 - [~] in progress
 - [x] done
 - [!] blocked
+- [>] deferred outside the approved phase scope
 
 ## Phase status
 
@@ -16,8 +17,8 @@
 | P3 | Endpoints and events | [x] done |
 | P4 | Delivery engine | [x] done |
 | P5 | Reliability | [x] done |
-| P6 | Logs and replay | [ ] pending |
-| P7 | Hardening | [ ] pending |
+| P6 | Logs and replay | [x] done |
+| P7 | Hardening | [x] done |
 | P8 | Observability and polish | [ ] pending |
 
 ## Phase task checklists
@@ -119,20 +120,73 @@
 
 ### P6 Logs and replay
 
-- [ ] Delivery/attempt listing and filters
-- [ ] Replay one
-- [ ] Replay dead letters
-- [ ] Replay event
-- [ ] Tests
+- [x] Phase 6a: additive replay schema, delivery replay model, log indexes, and replay settings
+- [x] Phase 6b: combined auth and tenant-scoped delivery logs API
+- [x] Delivery/attempt listing, filters, detail, and keyset pagination
+- [x] Read-time error redaction and explicit response allowlists
+- [x] Python 3.12 API/auth, tenant isolation, pagination, lease masking, redaction, and EXPLAIN tests
+- [x] Phase 6c: replay-aware delivery generations and worker fencing
+- [x] Phase 6d: single delivery replay API with tenant ownership, idempotency, cooldown, replay limit, and rolling tenant quota
+- [x] Atomic replay state/audit commit followed by safe best-effort Celery publication
+- [x] JWT/API-key replay authentication, audit metadata, and explicit accepted response allowlist
+- [x] Python 3.12 PostgreSQL replay endpoint tests and focused validation tests
+- [x] Phase 6e: bulk and event-level delivery replay, PostgreSQL integration verification
+- [x] Phase 6f: final hardening, documentation, and end-to-end verification
+
+#### Phase 6a — Schema, models, and settings
+
+Phase 6a is implemented and corrected. Revisions `20261212_05` and `20261212_06` add replay metadata/audit rows and tenant-scoped delivery/attempt log indexes. Corrective revision `20261212_07` adds the replay consistency check, completes replay audit columns, enforces tenant ownership with a composite delivery FK, adds the nullable API-key FK and partial idempotency index, and preserves the existing log indexes. Existing delivery rows keep their replay counters and timestamps; the existing replay `created_at` column is renamed to `requested_at`. Settings remain environment-backed with defaults of 60-second cooldown, 5 replays per delivery, tenant quota 20, and a 3600-second quota window. No Phase 6b routes, services, authentication, worker, bulk replay, or event replay behavior was added.
+
+Validation: revision `20261212_07` upgraded and downgraded on the isolated PostgreSQL 16 `webhook_test` database, then was reapplied. Catalog inspection confirmed all replay columns, the `ON DELETE SET NULL` API-key FK, tenant composite `ON DELETE CASCADE` FK, replay consistency check, partial unique idempotency index, and preserved delivery/attempt history indexes. New integration coverage verified cross-tenant replay rejection, API-key deletion nullification, replay idempotency uniqueness, delivery cascade, and consistency-check enforcement. PostgreSQL `alembic check` reported no metadata drift. Python 3.12 full suite passed: 145 tests, 1 existing Starlette/httpx deprecation warning. Ruff check, repository formatting check, and `git diff --check` passed. Phase 6b remains pending.
+
+#### Phase 6b — Authentication and delivery logs API
+
+Added a combined JWT/API-key dependency for the three read routes. Ambiguous credentials return 400 before either credential is validated; missing and invalid credentials return 401. Delivery listing, detail, and oldest-first attempt history use tenant-scoped queries with explicit delivery/endpoint/event tenant equality. The list uses stable `(created_at DESC, id DESC)` cursor pagination and validates filters and timezone-aware date bounds. Live leases are computed with PostgreSQL time, and `next_attempt_at` is hidden during a live lease. Responses use dedicated allowlists; attempt error text is redacted at read time and capped at 200 characters. No replay behavior or worker changes were added.
+
+Validation: Python 3.12 PostgreSQL suite passed: 178 tests, 1 existing Starlette/httpx deprecation warning. Tests cover both auth methods on all three routes, ambiguous-auth precedence and API-key `last_used_at`, revoked/inactive credentials, tenant isolation including inconsistent joined ownership, cursor ties and inserts between pages, filters and date edges, lease masking, attempt outcomes and replay generations, redaction, response keys/OpenAPI, and EXPLAIN plans using both tenant-time indexes. Ruff, formatting, Alembic metadata check, and `git diff --check` passed. Phase 6c replay operations remain pending.
+
+#### Phase 6d — Single delivery replay API
+
+Added `POST /v1/deliveries/{delivery_id}/replay` with combined JWT/API-key authentication, same-response 404 tenant isolation, trimmed reason and idempotency key validation, and an explicit 202 response. New `delivery_replays` rows capture the prior status, global attempt base, reason, auth method, and API-key ID. The write service locks the user then delivery, returns matching idempotent records before cooldown/quota checks, enforces eligible terminal statuses, PostgreSQL-time cooldown, per-delivery maximum, and tenant rolling quota, then updates delivery state and inserts the audit row in one transaction. The existing task is published only after commit; publication errors log only the delivery ID and error type and leave the replay pending for sweeper recovery. Existing worker generation fencing was preserved.
+
+Validation: full Python 3.12 PostgreSQL test suite passed: 206 tests, 1 existing Starlette/httpx deprecation warning. New replay-specific PostgreSQL coverage passed: 8 tests for JWT/API-key audit metadata, idempotency and reason mismatch, eligibility, authentication conflicts, tenant isolation, publication failure durability, cooldown, maximum, and quota. Focused unit tests passed: 7 tests for reason/key normalization and response fields. Ruff check, Ruff format check, OpenAPI route presence, and `git diff --check` passed. No migration or dependency was needed. Phase 6f remains pending.
+
+#### Phase 6e — Bulk and event-level delivery replay
+
+Implemented `POST /v1/deliveries/replay` for up to 100 unique delivery IDs and `POST /v1/events/{event_id}/replay` for persisted event fan-out rows. Both return itemized accepted/rejected outcomes, reuse per-delivery idempotency, apply eligibility/cooldown/replay-limit/tenant-quota checks, and commit accepted delivery changes and audit rows together before best-effort task publication. Event replay is tenant-scoped and never creates deliveries or rematches endpoints. Added PostgreSQL integration coverage for partial success, duplicate/oversized batches, idempotency, publication failure, event replay scope, and cross-tenant event access. No schema migration or dependency change.
+
+Verification: project Compose PostgreSQL 16.16 connected to the dedicated `webhook_test` database. Python 3.12 focused Phase 6c worker-fencing and Phase 6d/6e replay tests passed: 24 passed. Full Python 3.12 test suite passed: 209 passed, 0 failed, 0 skipped. Alembic `check` reported no new upgrade operations. Phase 6e is complete; Phase 6f remains pending.
+
+#### Phase 6f — Final cleanup and local run preparation
+
+Reworked the README for GitHub visitors and Windows 11 local setup, including the architecture, directory map, stack, environment and secret setup, Compose services, migrations, API startup, Swagger UI, test/lint commands, endpoints, and example requests. Added host-loopback port mappings for the Compose PostgreSQL and Redis services so local `.venv` processes can connect. Completed the replay settings in `.env.example` and passed them through to the Compose API. No dependencies or product behavior were added.
+
+Verification: Python 3.12.10 full PostgreSQL suite passed: 209 passed, 0 failed, 0 skipped (one existing Starlette/httpx deprecation warning). Ruff check, Ruff formatting check (96 files), `git diff --check`, Compose configuration validation, OpenAPI generation (17 paths, 21 operations, all with summaries and responses), and Alembic `check` against the migrated dedicated `webhook_test` database all passed. `/docs` is enabled. `.env` remains ignored and untracked; it was not read or modified. The development `webhook` database remains at revision `20261212_03` and needs `alembic upgrade head` before local API use. Phase 6 is complete.
 
 ### P7 Hardening
 
 - [x] Event-ingestion idempotency keys (implemented in Phase 3)
-- [ ] Rate limiting
-- [ ] SSRF protection
-- [ ] Circuit breaker
-- [ ] Secret rotation
-- [ ] Tests
+- [x] PostgreSQL-backed fixed-window rate limiting for login attempts and new event ingestion
+- [x] SSRF protection: runtime DNS validation of every answer, numeric-IP connection pinning, and manually validated redirects
+- [>] Circuit breaker — deferred outside the approved Phase 7 scope
+- [>] Secret rotation — deferred outside the approved Phase 7 scope
+- [x] SSRF resolver, fail-closed pinning, TLS identity, DNS-rebinding, redirect, and request-budget tests
+
+#### Phase 7 SSRF protection
+
+Added runtime URL/DNS validation immediately before each delivery. The resolver rejects localhost-style names, failed or empty lookups, and every non-public address class (including multicast and reserved ranges); mixed public/private answers fail closed. The custom httpcore network backend resolves again at socket creation, validates the complete answer set, and opens TCP to a numeric validated address while httpcore retains the original hostname for TLS SNI/certificate verification and HTTP Host. Delivery disables environment proxies and follows redirects manually, validating each target before sending. HMAC request bytes, retry policy, attempts, leases, and replay paths remain on the existing delivery flow.
+
+httpcore remains a direct dependency because httpx's public Client/HTTPTransport API has no DNS pinning hook. Unsupported transport/pool configurations now fail closed, and the dependency ranges are narrowed to httpx 0.29.x and httpcore 1.0.x (starting at 1.0.9). Each delivery's HTTP/redirect chain has a 40-second budget capped further to stop five seconds before the 60-second lease deadline; bounded resolver workers ensure slow DNS lookups cannot silently outlast that request budget. Tests exercise numeric-IP TCP dialing, SNI, hostname certificate validation, Host, DNS rebinding, redirect behavior and cleanup, and the Phase 6 worker tests target `Client.send`.
+
+SSRF verification (2026-12-14): Python 3.12.16 full suite against PostgreSQL 16 `webhook_test` passed: 262 passed, 0 failed, 0 skipped, with one existing Starlette/httpx deprecation warning. Selected Phase 6 PostgreSQL regressions passed separately: 66 passed, 0 skipped. Alembic current reported `20261212_07 (head)` and `alembic check` detected no new upgrade operations. Ruff check, Ruff format check (98 files), and `git diff --check` passed. The suite and Alembic check used the separate test database; the development database was not migrated.
+
+#### Phase 7 PostgreSQL-backed rate limiting
+
+Added atomic PostgreSQL fixed-window counters for login attempts by direct client IP and new event ingestion by authenticated user ID. Limits default to 10 login attempts and 120 new event requests per 60-second window, configurable through `LOGIN_RATE_LIMIT_REQUESTS`, `EVENT_RATE_LIMIT_REQUESTS`, and `RATE_LIMIT_WINDOW_SECONDS`. Matching event idempotency replays retain their existing response and do not consume a new-event allowance. HTTP 429 includes `Retry-After`; database failures fail closed with HTTP 503. Counter identities are SHA-256 hashed, and expired rows are opportunistically cleaned up. No forwarding headers are trusted.
+
+The approved scope defers the circuit breaker and secret rotation. Delivery retry, lease, and recovery mechanisms already cover the portfolio reliability demonstration; a circuit breaker adds separate persistent operational state. Signing-secret rotation needs receiver coordination and a defined overlap policy, while encryption-key rotation requires versioned ciphertext and key migration. Neither is required for this approved Phase 7 scope.
+
+Verification: Python 3.12 PostgreSQL full suite passed: 270 passed, 0 failed, 0 skipped, with one existing Starlette/httpx deprecation warning. Focused limiter/config tests passed: 10 passed. Alembic current is `20261214_09 (head)` and `alembic check` found no metadata drift against the dedicated `webhook_test` database. Ruff check and format check passed (103 files); Docker Compose configuration validation and `git diff --check` passed. The development database was not migrated. Phase 7 is complete within the approved scope; Phase 8 remains pending.
 
 ### P8 Observability and polish
 
@@ -151,9 +205,9 @@ Phase 1 verified commit: `66438795a02ab21af2806b502ae83d95d863f8e8`.
 
 Phase 2 is complete. Users register and authenticate with Argon2 passwords and HS256 JWTs. API keys are tenant-scoped, SHA-256 hashed, returned only at creation, and revocable. The user and API-key schema is managed by Alembic. Password/JWT/API-key protections, tenant isolation, migrations, and Docker smoke requests were verified.
 
-Phase 3 is complete. Tenant-scoped endpoints support CRUD, event subscriptions, deactivation, and one-time signing-secret disclosure. Endpoint secrets are encrypted at rest with AES-256-GCM under the dedicated `ENDPOINT_ENCRYPTION_KEY`; event ingestion validates bounded JSON payloads, persists idempotency fingerprints, and transactionally fans out pending delivery rows. The secret encryption key must be backed up: losing it makes existing endpoint secrets unrecoverable. URL checks reject local hostnames and non-public literal IPs, but DNS rebinding and advanced SSRF defenses remain Phase 7 work.
+Phase 3 is complete. Tenant-scoped endpoints support CRUD, event subscriptions, deactivation, and one-time signing-secret disclosure. Endpoint secrets are encrypted at rest with AES-256-GCM under the dedicated `ENDPOINT_ENCRYPTION_KEY`; event ingestion validates bounded JSON payloads, persists idempotency fingerprints, and transactionally fans out pending delivery rows. The secret encryption key must be backed up: losing it makes existing endpoint secrets unrecoverable. Phase 7 later added runtime DNS validation and pinned connections for SSRF protection.
 
-Phase 4 is complete. Newly committed delivery rows are dispatched to `webhooks`. The registered Celery task locks and claims only pending rows, signs the raw JSON body with the endpoint secret, streams the HTTP response without storing its body, and updates delivery status. Each request records a numbered `DeliveryAttempt`, HTTP status or safe network error category, start/completion timestamps, duration, and outcome. Duplicate task messages skip rows already claimed or completed. The opt-in mock receiver captures synthetic requests and supports configurable status codes and delays; it binds to loopback on the host by default. A final live smoke event reached Webhook.site and returned HTTP 200, with a persisted successful attempt. Retry scheduling and dead-letter transitions remain Phase 5 work; full DNS rebinding protection remains Phase 7 work.
+Phase 4 is complete. Newly committed delivery rows are dispatched to `webhooks`. The registered Celery task locks and claims only pending rows, signs the raw JSON body with the endpoint secret, streams the HTTP response without storing its body, and updates delivery status. Each request records a numbered `DeliveryAttempt`, HTTP status or safe network error category, start/completion timestamps, duration, and outcome. Duplicate task messages skip rows already claimed or completed. The opt-in mock receiver captures synthetic requests and supports configurable status codes and delays; it binds to loopback on the host by default. A final live smoke event reached Webhook.site and returned HTTP 200, with a persisted successful attempt. Retry scheduling and dead-letter transitions were added in Phase 5; DNS rebinding protection was added in Phase 7.
 
 Phase 5c is implemented. Delivery processing applies the Phase 5b failure and retry policy, persists retry due times in PostgreSQL, marks permanent or exhausted failures `dead`, fences completion with a unique expiring lease token, and sends a stable `X-Webhook-Delivery-Id`. Migration `20261212_04` safely keeps existing statuses: pending/retrying rows are immediately eligible, succeeded rows have no scheduled retry, and all leases start empty. Stop Phase 4 workers before applying the migration so old unfenced workers cannot finalize in-flight requests.
 
@@ -304,10 +358,11 @@ Docker end-to-end scenarios used the isolated `phase5f-smoke` Compose project, i
 
 ## Remaining tasks
 
-- Phase 5 is complete and verified. Phase 6 (delivery logs and replay) is the next pending phase.
+- Phase 7 is complete within the approved scope. The circuit breaker and secret rotation are deferred; Phase 8 remains pending.
 
 ## Known issues
 
 - Starlette emits a deprecation warning for its TestClient integration with `httpx`; tests pass and the project retains its specified `httpx` dependency.
-- Endpoint URL validation does not resolve DNS or prevent DNS rebinding; complete SSRF protection remains in Phase 7.
+- DNS-pinned delivery supports the constrained httpx/httpcore transport versions documented above; unsupported transport internals fail closed. DNS lookups that continue past their request timeout can occupy a bounded resolver worker until they return. The circuit breaker and secret rotation are deferred outside the approved Phase 7 scope.
 - Losing `ENDPOINT_ENCRYPTION_KEY` prevents decryption of existing endpoint signing secrets; keep a recoverable secret-manager backup.
+- The development `webhook` database is at migration revision `20261212_03`; run `python -m alembic upgrade head` before starting the local API. The separate `webhook_test` database is current and passed Alembic metadata consistency verification.

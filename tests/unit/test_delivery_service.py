@@ -3,6 +3,7 @@
 import hashlib
 import hmac
 import json
+import socket
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -25,6 +26,8 @@ def test_delivery_posts_signed_body_and_persists_attempt(monkeypatch, caplog) ->
         next_attempt_at=None,
         lease_expires_at=None,
         lease_token=None,
+        attempt_base=0,
+        replay_count=0,
     )
     endpoint = SimpleNamespace(
         id=endpoint_id,
@@ -39,6 +42,13 @@ def test_delivery_posts_signed_body_and_persists_attempt(monkeypatch, caplog) ->
     db.scalar.side_effect = [datetime.now(UTC), 0, datetime.now(UTC), delivery_id]
     monkeypatch.setattr("app.services.delivery.SessionLocal", lambda: db)
     monkeypatch.setattr("app.services.delivery.decrypt_endpoint_secret", lambda *_: secret)
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *_args, **_kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("8.8.8.8", 443))
+        ],
+    )
 
     with respx.mock(assert_all_called=True) as router:
         route = router.post(endpoint.url).mock(return_value=httpx.Response(202))
@@ -53,18 +63,21 @@ def test_delivery_posts_signed_body_and_persists_attempt(monkeypatch, caplog) ->
     assert signature == expected.hexdigest()
     assert request.headers["X-Webhook-Delivery-Id"] == str(delivery_id)
     assert result == "succeeded"
-    assert delivery.status == "succeeded"
+    # Guarded finalization uses SQL updates and does not mutate the claimed ORM object.
+    assert delivery.status == "retrying"
     attempt = db.add.call_args.args[0]
     assert attempt.attempt_number == 1
-    assert attempt.response_status_code == 202
-    assert attempt.completed_at >= attempt.started_at
-    assert attempt.response_duration_ms >= 0
-    assert attempt.outcome == "succeeded"
-    assert attempt.error_category is None
+    finalization = db.execute.call_args_list[-1].args[0]
+    values = {column.key: value.value for column, value in finalization._values.items()}
+    assert values["response_status_code"] == 202
+    assert values["completed_at"] >= attempt.started_at
+    assert values["response_duration_ms"] >= 0
+    assert values["outcome"] == "succeeded"
+    assert values["error_category"] is None
     assert secret not in caplog.text
     assert "ord_123" not in caplog.text
     assert endpoint.url not in caplog.text
-    assert db.commit.call_count == 2
+    assert db.commit.call_count == 3
     db.__exit__.assert_called_once()
 
 
@@ -76,6 +89,8 @@ def test_failure_to_persist_claim_does_not_send_http_request(monkeypatch) -> Non
         next_attempt_at=None,
         lease_expires_at=None,
         lease_token=None,
+        attempt_base=0,
+        replay_count=0,
     )
     endpoint = SimpleNamespace(
         id=uuid4(),

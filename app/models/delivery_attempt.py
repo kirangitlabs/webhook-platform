@@ -11,6 +11,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     String,
     UniqueConstraint,
@@ -32,6 +33,7 @@ class DeliveryAttempt(Base):
     __table_args__ = (
         CheckConstraint("attempt_number > 0", name="positive_number"),
         UniqueConstraint("delivery_id", "attempt_number"),
+        Index("ix_delivery_attempts_delivery_id_created_at", "delivery_id", "created_at"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)

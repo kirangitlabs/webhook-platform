@@ -1,5 +1,6 @@
 """PostgreSQL-backed delivery attempt and retry state tests."""
 
+import socket
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
@@ -17,6 +18,18 @@ from sqlalchemy.orm import Session
 from tests.integration.helpers import create_authenticated_user
 
 RECEIVER_URL = "https://receiver.example.test/tokenized-receiver"
+
+
+@pytest.fixture(autouse=True)
+def public_mock_receiver_dns(monkeypatch):
+    original_getaddrinfo = socket.getaddrinfo
+
+    def resolve(host, port, *args, **kwargs):
+        if host.endswith(".example.test"):
+            return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("8.8.8.8", port))]
+        return original_getaddrinfo(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
 
 
 def _create_pending_delivery(client, db_session: Session, email: str):
