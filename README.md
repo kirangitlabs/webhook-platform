@@ -1,182 +1,307 @@
 # Webhook Platform
 
-A multi-tenant webhook delivery API built with FastAPI and PostgreSQL. It accepts events, matches them to endpoint subscriptions, and delivers signed HTTP requests with durable retries, delivery logs, and replay controls. The project is intended as a readable portfolio example of authentication, tenant isolation, database-backed job state, and reliable background processing.
+A multi-tenant webhook delivery API built with FastAPI and PostgreSQL. It accepts events, matches them to endpoint subscriptions, and sends signed HTTP requests with durable retry, delivery history, and replay controls.
+
+This portfolio project demonstrates API design, tenant isolation, database-backed background work, and defensive outbound HTTP. It is a development and learning project, not a claim of production readiness.
+
+## The problem and the solution
+
+Applications often need to notify other systems when something happens. A direct HTTP call can fail when a receiver is unavailable, and repeating calls without tracking can lose events or create duplicates.
+
+Webhook Platform stores each accepted event and its destination deliveries in PostgreSQL, then dispatches delivery IDs to Celery workers. Attempts and retry times are persisted. A periodic database sweeper recovers work if queue publication or a worker is interrupted. Receivers get a stable delivery ID so they can deduplicate at-least-once requests.
 
 ## Features
 
-- JWT authentication, Argon2 password hashing, and revocable API keys whose raw values are shown only once.
-- Tenant-scoped endpoint management, event ingestion, and persistent idempotency keys.
-- HMAC-signed webhook requests and encrypted endpoint signing secrets.
-- Celery workers with application-managed retry policy, PostgreSQL leases, fencing, and a periodic database sweeper.
-- Tenant-scoped delivery and attempt history, safe error redaction, keyset pagination, and single, bulk, and event-level replay.
-- PostgreSQL-backed fixed-window rate limits for login attempts and new event ingestion.
-- Liveness and dependency readiness endpoints.
+- User registration and login, short-lived JWTs, Argon2 password hashes, and revocable API keys whose raw values are returned only once.
+- Tenant-scoped endpoint management and event ingestion, persistent idempotency keys, and atomic event-to-endpoint fan-out.
+- HMAC-signed webhook requests and endpoint signing secrets encrypted at rest.
+- Celery workers, PostgreSQL leases and fencing, delivery-attempt records, bounded retries, and scheduled recovery.
+- Tenant-scoped delivery history, filters, keyset pagination, safe error redaction, and audited single, bulk, and event-level replay.
+- PostgreSQL-backed fixed-window rate limits for login and new event ingestion.
+- SSRF defenses for webhook destinations, including DNS validation and address pinning.
+- Liveness and PostgreSQL/Redis readiness endpoints.
+- GitHub Actions CI for lint, format, and the full test suite.
 
-## Technology
+## Technology stack
 
-Python 3.12, FastAPI, Pydantic v2 and pydantic-settings, SQLAlchemy 2, psycopg 3, Alembic, PostgreSQL 16, Redis 7, Celery, httpx/httpcore, PyJWT, argon2-cffi, pytest, respx, and Ruff. PostgreSQL is the source of truth for delivery state; Redis carries Celery messages.
+| Area | Tools |
+|---|---|
+| API and validation | Python 3.12, FastAPI, Pydantic v2, pydantic-settings |
+| Data and migrations | Synchronous SQLAlchemy 2, psycopg 3, Alembic, PostgreSQL 16 |
+| Background work | Celery, Redis 7 as the broker, Celery Beat |
+| HTTP and security | httpx/httpcore, PyJWT, argon2-cffi, cryptography |
+| Development and tests | pytest, pytest-cov, respx, Ruff, Docker Compose |
 
-## Architecture and layout
+## Architecture overview
 
-HTTP routes validate requests and call services; services implement business rules and use SQLAlchemy models. Pydantic schemas define request and response shapes. Celery worker tasks call the delivery service, while the PostgreSQL sweeper recovers due work and expired leases. Alembic owns schema changes.
+FastAPI routes validate input and delegate to services. PostgreSQL stores application and delivery state. Redis carries Celery messages; it is not the source of truth and Celery results are not stored.
 
-```text
-app/
-  api/routes/       FastAPI route handlers
-  core/             Settings, security, time, logging, and redaction
-  db/               SQLAlchemy session and model registry
-  models/           PostgreSQL entities
-  schemas/          Validated API request and response models
-  services/         Authentication, endpoint, event, delivery, and replay logic
-  worker/           Celery application and tasks
-migrations/         Alembic configuration and revisions
-tests/              Unit and PostgreSQL integration tests
-tools/              Development mock webhook receiver
-docker-compose.yml  API/worker/Beat plus PostgreSQL and Redis services
+```mermaid
+flowchart LR
+    client[API client] -->|Authenticated request| api[FastAPI routes]
+    api --> services[Application services]
+    services -->|Events, deliveries, attempts, audit| postgres[(PostgreSQL)]
+    services -.->|Delivery IDs| redis[(Redis broker)]
+    beat[Celery Beat] -->|Sweep task every 10 seconds| redis
+    redis --> worker[Celery worker]
+    worker -->|Claims, attempts, outcomes| postgres
+    worker -->|Signed HTTP request| receiver[Webhook receiver]
 ```
 
-## Windows 11 local setup
+See [docs/architecture.md](docs/architecture.md) for component responsibilities, detailed flows, and design decisions.
 
-Install Python 3.12 and Docker Desktop, start Docker Desktop, and use PowerShell from the repository directory. Docker Compose uses the `postgres` service (PostgreSQL 16) and `redis` service (Redis 7). Their ports are published on loopback so Python processes on Windows can connect. The `api`, `worker`, and `beat` services are available when running the full Compose stack.
+## Webhook delivery lifecycle
 
-On a fresh clone, copy the included local-development defaults to create `.env`, then replace the example secret values with development secrets. `.env.example` contains usable local-development defaults as well as example secret values; it is not exclusively placeholders. Do not commit `.env`.
+1. An authenticated tenant submits an event. An optional `Idempotency-Key` prevents duplicate event creation for that tenant.
+2. The API selects active endpoints whose event filters match. The event and its pending delivery rows are committed together.
+3. The API attempts to publish delivery IDs to Celery. If publication fails, committed rows remain in PostgreSQL for the sweeper.
+4. A worker claims a due delivery, persists an attempt and lease, then sends a signed request. Completion is accepted only while the worker holds the current lease token and replay generation.
+5. A successful 2xx response marks the delivery `succeeded`. Retryable failures receive a persisted due time; terminal failures become `dead`.
+6. Celery Beat schedules a sweep every 10 seconds. The sweeper claims due or expired-lease rows in bounded batches with PostgreSQL `SKIP LOCKED` and republishes them.
+
+Delivery states are `pending`, `retrying`, `succeeded`, and `dead`. Network timeouts/connection errors and HTTP 408, 425, 429, and 5xx responses are retryable; the maximum is eight attempts per delivery generation. Backoff uses equal jitter, starts from a 30-second cap, and is capped at one hour. A valid HTTP 429 `Retry-After` value can extend the delay up to that cap.
+
+Delivery is **at least once**, not exactly once. Receivers should deduplicate with `X-Webhook-Delivery-Id`. Requests include `X-Webhook-Signature: t=<unix>,v1=<hmac_sha256(secret, "<t>.<raw_body>")>`.
+
+## Database overview
+
+PostgreSQL is the authoritative store and Alembic manages schema changes.
+
+| Table | Purpose |
+|---|---|
+| `users` | Tenant identities and Argon2 password hashes |
+| `api_keys` | Tenant-owned key prefixes, hashes, revocation, and use metadata |
+| `endpoints` | Destinations, event filters, and encrypted signing secrets |
+| `events` | Accepted payloads and tenant-scoped idempotency fingerprints |
+| `deliveries` | One event-to-endpoint work item, status, due time, lease, and replay generation |
+| `delivery_attempts` | One record for each delivery attempt |
+| `delivery_replays` | Audit metadata for user-requested delivery replays |
+| `rate_limit_counters` | Fixed-window counters keyed by hashed identity |
+
+IDs are UUIDs and timestamps are timezone-aware. Events and matching delivery rows are written in one transaction; `(event_id, endpoint_id)` is unique.
+
+## API overview
+
+Routes are versioned under `/v1`. Registration and login are public. `/v1/auth/me`, API key management, endpoint management, and event ingestion require a bearer JWT. Delivery list/detail/attempt and replay routes accept either a JWT or an API key in `X-API-Key`. `/v1/api-key/whoami` accepts an API key.
+
+| Method and path | Authentication | Purpose |
+|---|---|---|
+| `GET /health` | None | Liveness |
+| `GET /health/ready` | None | PostgreSQL and Redis readiness |
+| `POST /v1/auth/register`, `POST /v1/auth/login` | None | Account registration and JWT issue |
+| `GET /v1/auth/me` | JWT | Current user profile |
+| `POST/GET /v1/api-keys`, `DELETE /v1/api-keys/{key_id}` | JWT | Create, list, and revoke API keys |
+| `GET /v1/api-key/whoami` | API key | Verify API key identity |
+| `POST/GET /v1/endpoints`, `GET/PATCH/DELETE /v1/endpoints/{endpoint_id}` | JWT | Manage webhook destinations |
+| `POST /v1/events` | JWT | Accept event and create matching deliveries |
+| `GET /v1/deliveries` | JWT or API key | Filtered, keyset-paginated delivery history |
+| `GET /v1/deliveries/{delivery_id}` | JWT or API key | Safe delivery details |
+| `GET /v1/deliveries/{delivery_id}/attempts` | JWT or API key | Attempt history |
+| `POST /v1/deliveries/{delivery_id}/replay` | JWT or API key | Replay one eligible delivery |
+| `POST /v1/deliveries/replay` | JWT or API key | Replay up to 100 specified deliveries |
+| `POST /v1/events/{event_id}/replay` | JWT or API key | Replay existing deliveries for a tenant event |
+
+### Representative requests
+
+Create an endpoint. The `signing_secret` is returned only once in the response.
+
+```http
+POST /v1/endpoints
+Authorization: Bearer <access_token>
+Content-Type: application/json
+
+{
+  "url": "https://receiver.example.net/hooks/orders",
+  "name": "Orders receiver",
+  "event_types": ["order.created"]
+}
+```
+
+Submit an event. Repeating a key with the same content returns the existing result; different content returns HTTP 409.
+
+```http
+POST /v1/events
+Authorization: Bearer <access_token>
+Idempotency-Key: order-demo-001
+Content-Type: application/json
+
+{
+  "event_type": "order.created",
+  "payload": {"order_id": "ord_123", "total": 25.5}
+}
+```
+
+List failed deliveries and replay an eligible delivery:
+
+```http
+GET /v1/deliveries?status=dead&limit=25
+Authorization: Bearer <access_token>
+
+POST /v1/deliveries/<delivery_id>/replay
+Authorization: Bearer <access_token>
+Idempotency-Key: support-case-42
+Content-Type: application/json
+
+{"reason": "Receiver recovered after maintenance"}
+```
+
+The delivery list supports `status` (repeatable), `endpoint_id`, `event_id`, `event_type`, `created_from`, `created_to`, `limit` (1–100), and an opaque `cursor`. Replay is limited to existing `succeeded` or `dead` deliveries that satisfy cooldown and quota rules. Responses omit payloads, endpoint URLs, signing secrets, and lease tokens.
+
+## Local development setup
+
+### Prerequisites
+
+- Python 3.12 (`>=3.12,<3.13` in `pyproject.toml`).
+- Docker with Docker Compose v2 for PostgreSQL 16 and Redis 7.
+- A terminal in the repository directory.
+
+`.env.example` contains local-development defaults and example secret values. Copy it to `.env`, replace `SECRET_KEY` and `ENDPOINT_ENCRYPTION_KEY` with distinct generated values, and keep `.env` out of source control. Keep the encryption key recoverable and stable while stored endpoint secrets need to be decrypted.
+
+Generate the key values with Python 3.12:
+
+```shell
+python3.12 -c "import secrets; print(secrets.token_urlsafe(48))"
+python3.12 -c "import base64, secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())"
+```
+
+Use the first for `SECRET_KEY` and the second for `ENDPOINT_ENCRYPTION_KEY`.
+
+### Linux, macOS, or WSL
+
+```shell
+cp .env.example .env
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -e ".[dev]"
+docker compose up -d postgres redis
+```
+
+Replace the two secret examples in `.env` before starting the API. Compose creates the development database `webhook`; create a separate test database once:
+
+```shell
+docker compose exec -T postgres psql -U webhook -d postgres -c "CREATE DATABASE webhook_test;"
+```
+
+For host-run commands, set loopback URLs in the current shell (overriding the Compose hostnames from `.env`), then migrate the development database:
+
+```shell
+export DATABASE_URL="postgresql+psycopg://webhook:webhook@localhost:5432/webhook"
+export TEST_DATABASE_URL="postgresql+psycopg://webhook:webhook@localhost:5432/webhook_test"
+export REDIS_URL="redis://localhost:6379/0"
+python -m alembic upgrade head
+```
+
+Run the API with `python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000 --no-proxy-headers`.
+
+### Windows 11 with PowerShell
+
+Install Python 3.12 and Docker Desktop. From the repository directory:
 
 ```powershell
 Copy-Item .env.example .env
-```
-
-Generate independent secret values with:
-
-```powershell
-py -3.12 -c "import secrets; print(secrets.token_urlsafe(64))"
-py -3.12 -c "import base64,secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())"
-```
-
-Use the first value for `SECRET_KEY` and the second for `ENDPOINT_ENCRYPTION_KEY`. The encryption key must remain stable: losing it prevents decrypting stored endpoint signing secrets. `.env.example` lists supported environment variables and local-development defaults. Its database and Redis URLs use Compose hostnames; the following local-Python commands override those with loopback addresses for the current PowerShell session.
-
-### Create and activate the virtual environment
-
-```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
 python -m pip install -e ".[dev]"
+docker compose up -d postgres redis
 ```
 
-If PowerShell blocks activation, use `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` in that PowerShell window, then activate again.
-
-### Start PostgreSQL and Redis
+Generate keys in PowerShell with `py -3.12 -c` using these commands:
 
 ```powershell
-docker compose up -d postgres redis
-docker compose ps
+py -3.12 -c "import secrets; print(secrets.token_urlsafe(48))"
+py -3.12 -c "import base64, secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())"
 ```
 
-Wait until both services report healthy. Keep Docker Desktop running while using the local API. The default Compose database is `webhook` with user/password `webhook`, suitable only for local development.
+Replace the example secret values in `.env`, then create the test database once:
 
-### Configure host connections and migrate
+```powershell
+docker compose exec -T postgres psql -U webhook -d postgres -c "CREATE DATABASE webhook_test;"
+```
 
-Set connection URLs for local Python tools. These overrides do not edit `.env` and apply only to the current PowerShell window:
+Set host-side database/Redis URLs in this PowerShell session and migrate:
 
 ```powershell
 $env:DATABASE_URL = "postgresql+psycopg://webhook:webhook@localhost:5432/webhook"
-$env:REDIS_URL = "redis://localhost:6379/0"
 $env:TEST_DATABASE_URL = "postgresql+psycopg://webhook:webhook@localhost:5432/webhook_test"
-docker compose stop api worker beat
+$env:REDIS_URL = "redis://localhost:6379/0"
 python -m alembic upgrade head
 ```
 
-Stop old API/worker/Beat processes before applying schema changes. The migration command creates/updates the configured development database. Run it again after pulling schema changes. Keep `TEST_DATABASE_URL` pointed at a separate disposable test database; the integration suite applies migrations there and must never target the development database.
+Start the host API with `python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000 --no-proxy-headers`. If activation is blocked, use `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` in that PowerShell window and activate again.
 
-### Start FastAPI and open the docs
+### Full Docker Compose application
 
-In the same activated PowerShell window with the local connection variables set:
+Compose uses the internal PostgreSQL and Redis hostnames. After creating `.env`, replacing example keys, and creating `webhook_test`, start the stack:
 
-```powershell
-python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000 --no-proxy-headers
+```shell
+docker compose up -d postgres redis
+docker compose run --rm api alembic upgrade head
+docker compose up --build -d api worker beat
+docker compose ps
 ```
 
-Open Swagger UI at [http://localhost:8000/docs](http://localhost:8000/docs). OpenAPI JSON is at `http://localhost:8000/openapi.json`; liveness and readiness are `/health` and `/health/ready`. Swagger operations include request and response models generated from the Pydantic schemas.
+The API is bound to `127.0.0.1:8000`; open [Swagger UI](http://localhost:8000/docs). The mock receiver is optional and can be started with `docker compose --profile dev up -d mock-receiver`.
 
-The local API command starts only FastAPI. To process queued webhook requests and scheduled retries, open a second PowerShell window without the host `DATABASE_URL` and `REDIS_URL` overrides, then start the Compose `worker` and single-instance `beat` services. Compose uses its `postgres` and `redis` service hostnames inside containers:
+`docker compose stop` stops containers while retaining their volumes. `docker compose down` removes containers and the network but retains named volumes unless `--volumes` is supplied. Run exactly one Beat instance for the sweeper schedule.
 
-```powershell
-docker compose up -d --build worker beat
+## Migrations, tests, and lint
+
+With PostgreSQL running and `DATABASE_URL` pointing to the development database:
+
+```shell
+python -m alembic upgrade head
+python -m alembic current
+python -m alembic check
 ```
 
-Or run the entire containerized application with `docker compose up --build -d` after configuring `.env` for Compose hostnames. Run exactly one Beat instance.
+The integration fixture requires `TEST_DATABASE_URL`, verifies it names a different database from `DATABASE_URL`, and applies migrations there. Use a disposable database such as `webhook_test`; never point it at the development database.
 
-### Stop services
-
-Stop containers without deleting database data or named volumes:
-
-```powershell
-# In the uvicorn window, press Ctrl+C.
-# In the PowerShell window used for Compose:
-docker compose stop api worker beat postgres redis
-```
-
-`docker compose stop postgres redis` stops only infrastructure. `docker compose down` removes the containers and network but retains named data volumes unless `--volumes` is explicitly supplied. Do not use volume removal if you need the local database contents.
-
-## Tests, lint, and migrations
-
-With PostgreSQL running, the test URL set to a dedicated test database, and the virtual environment active:
-
-```powershell
+```shell
 python -m pytest
 python -m ruff check .
 python -m ruff format --check .
-python -m alembic check
 git diff --check
 ```
 
-The integration fixture upgrades the dedicated `TEST_DATABASE_URL`. Alembic `check` compares the current database schema with model metadata. It requires the database URL and database to be reachable.
+The suite contains unit and PostgreSQL integration tests; the project currently has 270 passing automated tests.
 
-## Request rate limits
+## GitHub Actions CI
 
-The API uses PostgreSQL-backed atomic fixed-window counters shared by all API processes. Login is limited by the direct TCP client IP and counts every attempt, including invalid credentials. New event ingestion is limited by authenticated user ID. A matching event idempotency replay is resolved before consuming a new-event allowance. Both bundled Uvicorn commands disable proxy-header handling, so the limiter sees the direct socket peer and ignores client-supplied forwarding headers. Deploy behind a proxy only after adding an explicit trusted-proxy policy.
+`.github/workflows/ci.yml` runs on pushes to `main` and pull requests targeting `main`. It uses Python 3.12, provisions PostgreSQL 16 and Redis 7 with health checks, installs `.[dev]`, and runs Ruff lint, Ruff format verification, and the complete pytest suite against `webhook_test`. CI keys are generated for the job; `DATABASE_URL` points to a separate sentinel database.
 
-Defaults are 10 login attempts and 120 new event submissions per 60-second fixed window. Configure them with `LOGIN_RATE_LIMIT_REQUESTS`, `EVENT_RATE_LIMIT_REQUESTS`, and `RATE_LIMIT_WINDOW_SECONDS`. A limited request receives HTTP 429 and a `Retry-After` header containing the remaining whole seconds in the current window. If PostgreSQL cannot safely update a counter, the request fails closed with HTTP 503 and `Retry-After: 1`; rate limiting is never silently bypassed. Counter keys are stored as SHA-256 hashes, and expired window rows are opportunistically removed as later requests arrive.
+## Security and limitations
 
-The current Phase 7 scope defers the circuit breaker and secret rotation. Delivery already has persistent retry, lease, and recovery behavior, while secret replacement needs a receiver coordination/overlap policy; both add operational state beyond the approved hardening goal for this portfolio iteration.
+- Passwords use Argon2. JWT signing uses `SECRET_KEY`; API keys are stored as hashes and their raw values are returned once.
+- Endpoint signing secrets are encrypted with AES-256-GCM using `ENDPOINT_ENCRYPTION_KEY`. Losing the key prevents decrypting existing endpoint secrets.
+- Delivery signs the exact JSON body bytes with HMAC-SHA256. Receivers should verify `X-Webhook-Signature` and deduplicate by `X-Webhook-Delivery-Id`.
+- Webhook URLs must use HTTP or HTTPS and may not contain credentials or common local hostname patterns. Delivery checks all DNS answers are public, pins the connection to a validated numeric address, disables environment proxies, and validates redirect targets individually.
+- Login limits use the direct TCP peer IP; event limits use tenant identity. The service does not currently trust proxy headers. Deployments behind a proxy need an explicit trusted-proxy policy.
+- Redis is transport, not durable state. PostgreSQL rows are recovered by the sweeper, but delivery is at least once and receivers must deduplicate.
+- SSRF pinning uses constrained httpx/httpcore transport hooks and fails closed if the expected transport is unavailable. Revalidate it when changing those dependency versions.
 
-## API overview and example requests
+This repository contains no deployment workflow and makes no production-readiness claim. Circuit breaking, secret rotation, trusted-proxy configuration, and Phase 8 observability/polish remain deferred.
 
-All `/v1` endpoints require authentication unless stated otherwise. Use a JWT in `Authorization: Bearer <ACCESS_TOKEN>` or an API key in `X-API-Key`; delivery log and replay routes support either method. Authentication, key management, endpoints, event ingestion, delivery logs, and replay operations are grouped in Swagger by tag.
+## Project structure
 
-| Method and path | Purpose |
-|---|---|
-| `GET /health`, `GET /health/ready` | Liveness and PostgreSQL/Redis readiness |
-| `POST /v1/auth/register`, `POST /v1/auth/login`, `GET /v1/auth/me` | Account and JWT lifecycle |
-| `POST /v1/api-keys`, `GET /v1/api-keys`, `DELETE /v1/api-keys/{key_id}` | Create, list, and revoke API keys |
-| `POST /v1/endpoints`, `GET /v1/endpoints`, `GET/PATCH/DELETE /v1/endpoints/{endpoint_id}` | Manage tenant webhook destinations |
-| `POST /v1/events` | Persist an event and fan it out to matching active endpoints |
-| `GET /v1/deliveries`, `GET /v1/deliveries/{id}`, `GET /v1/deliveries/{id}/attempts` | Browse tenant delivery and attempt history |
-| `POST /v1/deliveries/{id}/replay`, `POST /v1/deliveries/replay`, `POST /v1/events/{id}/replay` | Request single, bulk, or event-level replay |
+- `app/api/`: FastAPI routes and request dependencies.
+- `app/core/`: Settings, security, time, logging, and redaction.
+- `app/db/`: SQLAlchemy engine, sessions, and model registry.
+- `app/models/`, `app/schemas/`: PostgreSQL entities and Pydantic API models.
+- `app/services/`: Authentication, endpoint, event, delivery, replay, and safety logic.
+- `app/worker/`: Celery application, worker tasks, and Beat schedule.
+- `migrations/`: Alembic environment and versioned schema changes.
+- `tests/integration/`, `tests/unit/`: PostgreSQL-backed API/delivery and focused tests.
+- `tools/`: Development mock webhook receiver.
+- `docs/`: Architecture and inspection documents.
+- `.github/workflows/`: GitHub Actions CI.
 
-Register, then log in and copy the returned access token:
+## Deferred improvements
 
-```powershell
-$body = @{ email = "developer@example.com"; password = "a-long-local-password" } | ConvertTo-Json
-Invoke-RestMethod -Method Post -Uri http://localhost:8000/v1/auth/register -ContentType "application/json" -Body $body
-$login = Invoke-RestMethod -Method Post -Uri http://localhost:8000/v1/auth/login -ContentType "application/json" -Body $body
-$token = $login.access_token
-$headers = @{ Authorization = "Bearer $token" }
-```
+Explicitly deferred beyond completed Phases 1–7:
 
-Create an endpoint subscribed to `order.created`, then send an event with an optional idempotency key:
-
-```powershell
-$endpoint = @{ url = "https://webhook.site/your-test-url"; name = "Local demo"; event_types = @("order.created") } | ConvertTo-Json
-Invoke-RestMethod -Method Post -Uri http://localhost:8000/v1/endpoints -Headers $headers -ContentType "application/json" -Body $endpoint
-$event = @{ event_type = "order.created"; payload = @{ order_id = "ord_123"; total = 25.5 } } | ConvertTo-Json -Depth 5
-Invoke-RestMethod -Method Post -Uri http://localhost:8000/v1/events -Headers ($headers + @{ "Idempotency-Key" = "order-demo-001" }) -ContentType "application/json" -Body $event
-```
-
-Endpoint creation returns `signing_secret` once. Store it securely. Webhook URLs are checked again at delivery: every DNS answer must be public, and new sockets connect to a validated numeric address while retaining the hostname for TLS verification and the HTTP Host header. Redirects are followed manually and each target is checked; environment proxies are disabled for delivery. Delivery is at least once, so receivers should deduplicate using the stable `X-Webhook-Delivery-Id` header.
-
-Delivery logs accept filters including repeatable `status`, `endpoint_id`, `event_id`, `event_type`, `created_from`, `created_to`, `limit` (maximum 100), and an opaque `cursor`. Replay accepts an optional reason and `Idempotency-Key`; ineligible deliveries return item-level rejections for bulk/event requests. Responses intentionally omit payloads, endpoint URLs, credentials, and lease tokens.
-
-## GitHub and secret handling
-
-`.gitignore` excludes `.env` (while allowing `.env.example`), virtual environments, Python/test/lint caches, coverage output, build artifacts, and IDE settings. Keep real database passwords, JWT keys, endpoint encryption keys, API keys, and webhook signing secrets out of source control and logs. Review `git status` before publishing and commit only files you intend to share.
+- A circuit breaker for destinations with repeated failures.
+- Signing-secret rotation with a receiver overlap/coordination policy.
+- Trusted-proxy configuration for deployments behind a reverse proxy.
+- Phase 8 observability and polish.
