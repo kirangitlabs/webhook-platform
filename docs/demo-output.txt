@@ -1,0 +1,18 @@
+Captured verification output, run locally on this machine (Python 3.12).
+
+Commands:
+  python -m ruff check .
+  python -m ruff format --check .
+  python -m pytest --collect-only -q
+  python -m pytest -q
+
+Output:
+
+All checks passed!
+106 files already formatted
+271 tests collected in 0.15s
+182 passed, 89 skipped, 9 warnings in 5.07s
+
+The 89 skipped tests are the PostgreSQL integration tests. They skip locally
+because Docker is not running and TEST_DATABASE_URL is not set. GitHub Actions
+CI provisions PostgreSQL 16 and Redis 7 and runs the full 271 test suite.

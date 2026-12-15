@@ -352,3 +352,11 @@ Explicitly deferred beyond completed Phases 1–7:
 - Signing-secret rotation with a receiver overlap/coordination policy.
 - Trusted-proxy configuration for deployments behind a reverse proxy.
 - Phase 8 observability and polish.
+
+## Demonstration
+
+Captured verification output from a real local run (lint clean, 271 tests collected, 182 passed with the 89 PostgreSQL integration tests skipped for lack of a local database) is kept in [docs/demo-output.txt](docs/demo-output.txt). GitHub Actions provisions PostgreSQL 16 and Redis 7 and runs the full suite, so the CI badge at the top of this README is the end to end proof.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
