@@ -300,7 +300,19 @@ python -m ruff format --check .
 git diff --check
 ```
 
-The suite contains unit and PostgreSQL integration tests; the latest verified full test run passed 271 automated tests.
+The suite contains unit and PostgreSQL integration tests; the latest verified full test run passed 271 automated tests (182 pass locally without Docker, the 89 PostgreSQL integration tests skip and run in CI).
+
+| Area | Test files | Tests |
+|------|-----------|-------|
+| Authentication and API keys | `test_auth_api`, `test_api_keys_api`, `test_api_key_security`, `test_auth_service`, `test_config` | 15 |
+| Endpoints and events API | `test_endpoints_api`, `test_events_api`, `test_endpoint_schemas`, `test_endpoint_secrets` | 21 |
+| Delivery pipeline, replays and recovery | `test_deliveries_api`, `test_delivery_attempts`, `test_delivery_replay_api`, `test_delivery_replay_schema`, `test_delivery_sweeper`, `test_delivery_logs`, `test_delivery_replays`, `test_delivery_service`, `test_phase6c_delivery_fencing` | 89 |
+| Retry policy and worker tasks | `test_retry_policy`, `test_tasks` | 52 |
+| SSRF defenses and security helpers | `test_ssrf`, `test_security` | 68 |
+| Rate limiting and readiness | `test_rate_limiting`, `test_readiness_endpoint` | 10 |
+| Health, schemas, mock receiver | `test_health`, `test_schemas`, `test_mock_receiver` | 16 |
+
+Notable cases: SSRF tests cover redirect chains, DNS rebinding between preflight and connect, IPv4 and IPv6 private ranges, and fail-closed behaviour when the pinned transport is unavailable. Delivery tests cover lease fencing, sweeper recovery of unpublished work, and idempotent replay.
 
 ## GitHub Actions CI
 
