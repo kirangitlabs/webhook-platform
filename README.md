@@ -1,5 +1,7 @@
 # Webhook Platform
 
+[![CI](https://github.com/kirangitlabs/webhook-platform/actions/workflows/ci.yml/badge.svg)](https://github.com/kirangitlabs/webhook-platform/actions/workflows/ci.yml)
+
 Webhook Platform is a multi-tenant API for accepting application events and delivering them to subscribed HTTP endpoints. It records events, delivery attempts, and replay history in PostgreSQL so work can be retried and inspected when a receiver is unavailable.
 
 ## The problem
